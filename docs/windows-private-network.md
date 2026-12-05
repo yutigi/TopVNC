@@ -55,6 +55,58 @@ still be overridden by managed policy or a VPN filter. The launcher does not
 control VPNs, firewall rules, audit settings, or execution policy. Native TopVNC traffic uses TLS 1.3 by default; the launcher requires the two PEM credential paths and never falls back to plaintext. Keep actual deployment
 addresses, machine names, and firewall-rule identifiers out of shared runbooks.
 
+## Connect from a Mac
+
+Build the viewer once, then open it with the Windows host's private address and
+port. If the host has an SSH alias, `ssh -G` prints the address its `HostName`
+resolves to:
+
+```sh
+cargo build --release
+ssh -G office-pc | awk '$1 == "hostname" { print $2 }'   # Replace office-pc with your alias
+./target/release/topvnc 192.168.50.10:5900                # Replace the example address
+```
+
+Enter the VNC password and click **CONNECT**. The viewer finds the trusted
+certificate in `certs.local` as usual.
+
+If the connection fails, check that the host answers. A bare TCP connect is not
+enough over a mesh VPN, which can accept the connection locally while the peer is
+offline, so wait for a TLS handshake. With a copy of the host's public
+certificate (`certs.local\server.pem`, never the key), this also checks the
+certificate:
+
+```sh
+openssl s_client -connect 192.168.50.10:5900 -tls1_3 -CAfile office-pc.pem \
+  -verify_return_error </dev/null
+```
+
+`Verify return code: 0 (ok)` means the host is up and presents the trusted
+certificate. A timeout means the host is asleep, off the VPN, or not running
+TopVNC.
+
+## Restart the Windows host from a Mac
+
+Over SSH you can check whether TopVNC is running and stop it. The SSH account
+needs administrator rights:
+
+```sh
+ssh office-pc 'powershell -NoProfile -Command "Get-Process topvnc -IncludeUserName -ErrorAction SilentlyContinue | Format-Table Id,SessionId,UserName,Path"'
+ssh office-pc 'powershell -NoProfile -Command "Stop-Process -Name topvnc"'
+```
+
+A process in session 0 is not on the desktop and cannot capture it. Starting
+TopVNC again is harder, because it must run in the signed-in user's desktop
+session, not the SSH session. A user must be signed in, and the display awake and
+unlocked. Start it in that session, for example with an interactive scheduled
+task that runs `target\release\topvnc.exe` as the console user, and give it the
+VNC password without putting the password on a command line or in the task.
+Then confirm the listener from the Mac with the `openssl s_client` check above.
+Start browser access again in **WEB** if needed.
+
+Keep machine-specific helpers that automate these steps, with your host aliases
+and paths, in the untracked `scripts.local/` folder, not in `scripts/`.
+
 ## Inspect the server
 
 From the server's ordinary PowerShell session:
