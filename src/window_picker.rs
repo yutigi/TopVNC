@@ -1,44 +1,26 @@
-//! Choosing one of the host's app windows in the F8 panel, and what the
-//! viewer says while the chosen one is not live. See
+//! The APPS tab of the F8 panel, where one of the host's app windows is
+//! chosen, and what the viewer says while the chosen one is not live. See
 //! `specs/026-window-streaming/spec.md`.
 
-use crate::ui::{ACCENT, BG, BORDER, Box2, CLOSE_SETTINGS, Canvas, ERROR, MUTED, PANEL, TEXT};
+use crate::ui::{ACCENT, BG, BORDER, Box2, Canvas, ERROR, MUTED, PANEL, SETTINGS_PANEL, TEXT};
 use std::sync::Arc;
-use topvnc::{HostWindow, ServedWindow, WindowState};
+use topvnc::{HostWindow, ServedDisplays, ServedWindow, WindowState};
 
-/// The panel's button for the app window, below the display buttons.
-pub const LIVE_WINDOW: Box2 = Box2 {
-    x: 118,
-    y: 153,
-    w: 298,
-    h: 22,
-};
-pub const ROWS_PER_PAGE: usize = 12;
-const ROW: Box2 = Box2 {
-    x: 24,
-    y: 66,
-    w: 392,
-    h: 44,
-};
-const ROW_STEP: usize = 48;
-const BACK: Box2 = Box2 {
-    x: 24,
-    y: 656,
-    w: 110,
-    h: 42,
-};
-const PREVIOUS: Box2 = Box2 {
-    x: 226,
-    y: 656,
-    w: 92,
-    h: 42,
-};
-const NEXT: Box2 = Box2 {
-    x: 324,
-    y: 656,
-    w: 92,
-    h: 42,
-};
+/// The first row, which is the desktop. The windows follow below.
+const ROW_Y: usize = 90;
+const ROW_HEIGHT: usize = 56;
+const ROW_STEP: usize = 62;
+/// Between the panel's frame and its rows.
+const MARGIN: usize = 16;
+/// Titles are long: the panel is as wide as the viewer allows, up to this.
+const MAX_WIDTH: usize = 720;
+/// The most windows shown without scrolling, in a viewer tall enough.
+const MAX_SHOWN: usize = 12;
+/// The PREV and NEXT buttons, which are there only if the list scrolls.
+const FOOTER_HEIGHT: usize = 42;
+const FOOTER_BUTTON_WIDTH: usize = 72;
+/// The square with an app's first letter.
+const TILE: usize = 36;
 
 /// Whether windows can be chosen, or why not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,8 +51,10 @@ pub struct WindowPicker {
     /// The list last taken over from the host.
     latest: Arc<[HostWindow]>,
     rows: Arc<Vec<Row>>,
-    /// The page shown, while the list is open.
-    page: Option<usize>,
+    /// The first window shown, while the list is open.
+    first: Option<usize>,
+    /// The viewer's size in logical pixels, which the list adapts to.
+    size: (usize, usize),
     /// The window asked for, until the host serves or refuses it.
     requested: Option<u32>,
 }
@@ -78,9 +62,10 @@ pub struct WindowPicker {
 /// What a click in the open list does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Click {
-    Back,
-    Previous,
-    Next,
+    /// Move the list by this many windows; see [`WindowPicker::scroll`].
+    Scroll(isize),
+    /// Go back from a window to the display served before it.
+    Desktop,
     Choose(u32),
 }
 
@@ -105,9 +90,8 @@ impl WindowPicker {
                 state: WindowState::Live,
             };
             if served == Some(live) {
-                // The choice worked; go back to the settings.
-                self.requested = None;
-                self.page = None;
+                // The choice worked.
+                self.close();
             } else if !self
                 .rows
                 .iter()
@@ -140,9 +124,6 @@ impl WindowPicker {
                 });
             }
         }
-        if let Some(page) = &mut self.page {
-            *page = (*page).min(self.rows.len().saturating_sub(1) / ROWS_PER_PAGE);
-        }
     }
 
     pub fn offered(&self) -> bool {
@@ -155,32 +136,50 @@ impl WindowPicker {
     }
 
     pub fn is_open(&self) -> bool {
-        self.page.is_some()
+        self.first.is_some()
     }
 
     /// Open the list in the host's present order, frontmost first. The
-    /// caller asks the host for a new list.
+    /// caller asks the host for a new list, if it offers one.
     pub fn open(&mut self) {
-        self.page = Some(0);
+        self.first = Some(0);
         self.requested = None;
         self.rows = Arc::default();
         self.merge();
     }
 
     pub fn close(&mut self) {
-        self.page = None;
+        self.first = None;
         self.requested = None;
     }
 
-    fn pages(&self) -> usize {
-        self.rows.len().div_ceil(ROWS_PER_PAGE).max(1)
+    /// Lay the list out for a viewer of this size, in logical pixels.
+    pub fn resize(&mut self, size: (usize, usize)) {
+        self.size = size;
     }
 
-    /// Turn `pages` pages forward, or back if negative.
-    pub fn turn(&mut self, pages: isize) {
-        let last = self.pages() - 1;
-        if let Some(page) = &mut self.page {
-            *page = page.saturating_add_signed(pages).min(last);
+    /// How many windows are shown at once, if there are enough.
+    fn capacity(&self) -> usize {
+        let used = ROW_Y + ROW_STEP + FOOTER_HEIGHT + MARGIN + SETTINGS_PANEL.y;
+        (self.size.1.saturating_sub(used) / ROW_STEP).clamp(2, MAX_SHOWN)
+    }
+
+    fn scrolls(&self) -> bool {
+        self.rows.len() > self.capacity()
+    }
+
+    /// The first window shown. It depends on the viewer's size, so that a
+    /// larger viewer does not leave room unused below the last one.
+    fn first(&self) -> usize {
+        let last = self.rows.len().saturating_sub(self.capacity());
+        self.first.unwrap_or(0).min(last)
+    }
+
+    /// Move the list by this many windows, or back if negative.
+    pub fn scroll(&mut self, by: isize) {
+        if self.is_open() {
+            self.first = Some(self.first().saturating_add_signed(by));
+            self.first = Some(self.first());
         }
     }
 
@@ -198,120 +197,172 @@ impl WindowPicker {
         }
     }
 
+    /// The F8 panel: as large as the open list needs, or the settings.
+    pub fn panel(&self) -> Box2 {
+        if !self.is_open() {
+            return SETTINGS_PANEL;
+        }
+        let rows = 1 + self.rows.len().clamp(1, self.capacity());
+        // The gap below the last row separates it from the footer.
+        let content = if self.scrolls() {
+            rows * ROW_STEP + FOOTER_HEIGHT
+        } else {
+            (rows - 1) * ROW_STEP + ROW_HEIGHT
+        };
+        let bottom = ROW_Y + content + MARGIN;
+        Box2 {
+            w: self
+                .size
+                .0
+                .saturating_sub(2 * SETTINGS_PANEL.x)
+                .clamp(SETTINGS_PANEL.w, MAX_WIDTH),
+            h: bottom - SETTINGS_PANEL.y,
+            ..SETTINGS_PANEL
+        }
+    }
+
+    /// Row 0 is the desktop, and the windows shown follow.
+    fn row_area(&self, index: usize) -> Box2 {
+        let panel = self.panel();
+        Box2 {
+            x: panel.x + MARGIN,
+            y: ROW_Y + index * ROW_STEP,
+            w: panel.w - 2 * MARGIN,
+            h: ROW_HEIGHT,
+        }
+    }
+
     fn shown_rows(&self) -> impl Iterator<Item = (Box2, &Row)> {
-        let first = self.page.unwrap_or(0) * ROWS_PER_PAGE;
         self.rows
             .iter()
-            .skip(first)
-            .take(ROWS_PER_PAGE)
+            .skip(self.first())
+            .take(self.capacity())
             .enumerate()
-            .map(|(index, row)| {
-                let area = Box2 {
-                    y: ROW.y + index * ROW_STEP,
-                    ..ROW
-                };
-                (area, row)
-            })
+            .map(|(index, row)| (self.row_area(index + 1), row))
+    }
+
+    /// The PREV and NEXT buttons that have somewhere to go, and by how much.
+    fn scroll_buttons(&self) -> impl Iterator<Item = (Box2, &'static str, isize)> {
+        let panel = self.panel();
+        let next = Box2 {
+            x: panel.x + panel.w - MARGIN - FOOTER_BUTTON_WIDTH,
+            y: panel.y + panel.h - MARGIN - FOOTER_HEIGHT,
+            w: FOOTER_BUTTON_WIDTH,
+            h: FOOTER_HEIGHT,
+        };
+        let previous = Box2 {
+            x: next.x - FOOTER_BUTTON_WIDTH - 8,
+            ..next
+        };
+        let by = self.capacity() as isize;
+        let (back, forward) = (
+            self.first() > 0,
+            self.first() + self.capacity() < self.rows.len(),
+        );
+        [(previous, "PREV", -by, back), (next, "NEXT", by, forward)]
+            .into_iter()
+            .filter(|(.., enabled)| *enabled)
+            .map(|(area, label, by, _)| (area, label, by))
     }
 
     /// What a click at (`x`, `y`) in the open list does.
     pub fn click(&self, x: usize, y: usize) -> Option<Click> {
-        let page = self.page?;
-        if BACK.contains(x, y) {
-            Some(Click::Back)
-        } else if PREVIOUS.contains(x, y) && page > 0 {
-            Some(Click::Previous)
-        } else if NEXT.contains(x, y) && page + 1 < self.pages() {
-            Some(Click::Next)
-        } else {
-            self.shown_rows()
-                .find(|(area, row)| row.open && area.contains(x, y))
-                .map(|(_, row)| Click::Choose(row.window.id))
+        if !self.is_open() || !self.offered() {
+            return None;
         }
+        if self.row_area(0).contains(x, y) {
+            return Some(Click::Desktop);
+        }
+        if let Some((.., by)) = self.scroll_buttons().find(|(area, ..)| area.contains(x, y)) {
+            return Some(Click::Scroll(by));
+        }
+        self.shown_rows()
+            .find(|(area, row)| row.open && area.contains(x, y))
+            .map(|(_, row)| Click::Choose(row.window.id))
     }
 
-    /// Draw the settings panel's APP row.
-    pub fn draw_button(&self, canvas: &mut Canvas<'_>) {
-        canvas.text(24, LIVE_WINDOW.y + 4, "APP", ACCENT, 2);
+    /// Draw the open list in place of the settings, below the tabs.
+    pub fn draw_list(&self, canvas: &mut Canvas<'_>, displays: Option<ServedDisplays>) {
+        let x = self.row_area(0).x;
         let reason = match self.offer {
-            Offer::Offered => {
-                let label = match self.served {
-                    None => "CHOOSE WINDOW".into(),
-                    Some(served) => self
-                        .latest
-                        .iter()
-                        .chain(self.rows.iter().map(|row| &row.window))
-                        .find(|window| window.id == served.id)
-                        .map_or_else(|| "ONE APP WINDOW".into(), name),
-                };
-                let label = shorten(&label, (LIVE_WINDOW.w - 24) / 12);
-                canvas.button(LIVE_WINDOW, &label, self.served.is_some());
-                return;
-            }
-            Offer::NotOffered => "NOT OFFERED BY THIS HOST",
-            Offer::NeedsPassword => "NEEDS A HOST PASSWORD",
+            Offer::Offered => None,
+            Offer::NotOffered => Some([
+                "NOT OFFERED BY THIS HOST",
+                "SHOWING ONE APP WINDOW NEEDS AN",
+                "UPDATED TOPVNC HOST ON WINDOWS.",
+            ]),
+            Offer::NeedsPassword => Some([
+                "NEEDS A HOST PASSWORD",
+                "WINDOW TITLES CAN BE PRIVATE.",
+                "SET A PASSWORD ON THE HOST.",
+            ]),
         };
-        canvas.text(LIVE_WINDOW.x, LIVE_WINDOW.y + 8, reason, MUTED, 1);
-    }
-
-    /// Draw the open list in place of the settings.
-    pub fn draw_list(&self, canvas: &mut Canvas<'_>) {
-        canvas.text(24, 28, "CHOOSE A WINDOW", TEXT, 3);
-        canvas.button(CLOSE_SETTINGS, "CLOSE", false);
-        canvas.text(
-            24,
-            54,
-            "EVERY VIEWER OF THIS HOST WILL SEE ONLY THAT WINDOW",
-            MUTED,
-            1,
+        if let Some([what, why, how]) = reason {
+            canvas.text(x, ROW_Y, what, TEXT, 2);
+            canvas.text(x, ROW_Y + 30, why, MUTED, 2);
+            canvas.text(x, ROW_Y + 52, how, MUTED, 2);
+            return;
+        }
+        // The choice is shared, like the display and the served size.
+        canvas.text(x, 64, "ALL VIEWERS SEE YOUR CHOICE", MUTED, 2);
+        let desktop = match displays {
+            Some(ServedDisplays { served: 0, .. }) => "ALL DISPLAYS".into(),
+            Some(ServedDisplays { served, count }) => format!("DISPLAY {served} OF {count}"),
+            None => String::new(),
+        };
+        let look = if self.served.is_none() {
+            Look::Served
+        } else {
+            Look::Open
+        };
+        let note = if self.served.is_none() { "SHOWN" } else { "" };
+        draw_row(
+            canvas,
+            self.row_area(0),
+            look,
+            ["FULL DESKTOP", &desktop],
+            (note, false),
         );
         if self.rows.is_empty() {
-            canvas.text(ROW.x, ROW.y + 16, "NO OPEN WINDOWS YET", MUTED, 2);
+            let area = self.row_area(1);
+            canvas.text(area.x, area.y + 21, "NO OPEN WINDOWS YET", MUTED, 2);
         }
         for (area, row) in self.shown_rows() {
             let window = &row.window;
-            let served = self.served.is_some_and(|served| served.id == window.id);
-            let (fill, frame, strong, weak) = if served {
-                (ACCENT, ACCENT, BG, BG)
+            let served = self.served.filter(|served| served.id == window.id);
+            let look = if served.is_some() {
+                Look::Served
             } else if row.open {
-                (PANEL, BORDER, TEXT, MUTED)
+                Look::Open
             } else {
-                (BG, BORDER, BORDER, BORDER)
+                Look::Closed
             };
-            canvas.fill(area, fill);
-            canvas.frame(area, frame);
-            let (note, color) = if !row.open {
-                ("CLOSED", weak)
-            } else if self.requested == Some(window.id) && !window.capture_failed {
-                ("OPENING", strong)
+            let note = if !row.open {
+                ("CLOSED", false)
             } else if window.capture_failed {
-                ("CANNOT BE CAPTURED", if served { BG } else { ERROR })
+                ("CANNOT CAPTURE", true)
+            } else if self.requested == Some(window.id) {
+                ("OPENING", false)
             } else if window.minimized {
-                ("MINIMIZED", weak)
+                ("MINIMIZED", false)
+            } else if served.is_some_and(|served| served.state == WindowState::Live) {
+                ("SHOWN", false)
             } else {
-                ("", weak)
+                ("", false)
             };
-            let note_width = note.len() * 6;
-            let right = area.x + area.w - 10;
-            canvas.text(right - note_width, area.y + 9, note, color, 1);
-            let name_chars = (right - note_width - area.x - 20) / 12;
-            let app = shorten(&name(window), name_chars);
-            canvas.text(area.x + 10, area.y + 7, &app, strong, 2);
-            let title = shorten(&window.title, (area.w - 20) / 6);
-            canvas.text(area.x + 10, area.y + 29, &title, weak, 1);
+            draw_row(canvas, area, look, [name(window), &window.title], note);
         }
-        canvas.button(BACK, "BACK", false);
-        if self.pages() > 1 {
-            let page = self.page.unwrap_or(0);
-            let label = format!("{} / {}", page + 1, self.pages());
-            canvas.text(150, BACK.y + 17, &label, MUTED, 1);
-            for (area, label, enabled) in [
-                (PREVIOUS, "PREV", page > 0),
-                (NEXT, "NEXT", page + 1 < self.pages()),
-            ] {
-                if enabled {
-                    canvas.button(area, label, false);
-                }
+        if self.scrolls() {
+            let footer = self.panel().y + self.panel().h - MARGIN - FOOTER_HEIGHT;
+            let label = format!(
+                "{}-{} OF {}",
+                self.first() + 1,
+                self.first() + self.capacity(),
+                self.rows.len()
+            );
+            canvas.text(x, footer + 14, &label, MUTED, 2);
+            for (area, label, _) in self.scroll_buttons() {
+                canvas.button(area, label, false);
             }
         }
     }
@@ -330,12 +381,12 @@ impl WindowPicker {
     /// The picture is then old, and the host does not show another one by
     /// itself.
     pub fn notice(&self) -> Option<Notice> {
-        let choose_another = "F8: CHOOSE ANOTHER WINDOW OR A DISPLAY";
+        let choose_another = "F8 > APPS: CHOOSE ANOTHER WINDOW OR THE DESKTOP";
         match self.served?.state {
             WindowState::Live => None,
             WindowState::Hidden => Some(Notice([
                 "THE APP WINDOW IS MINIMIZED ON THE HOST",
-                "F8: CHOOSE IT AGAIN TO SHOW IT, OR CHOOSE A DISPLAY",
+                "F8 > APPS: CHOOSE IT AGAIN TO SHOW IT, OR THE DESKTOP",
             ])),
             WindowState::Closed => Some(Notice([
                 "THE APP WINDOW WAS CLOSED ON THE HOST",
@@ -351,12 +402,64 @@ impl WindowPicker {
 
 /// What to call a window in large type: its app, or its title if the host
 /// did not learn the app.
-fn name(window: &HostWindow) -> String {
+fn name(window: &HostWindow) -> &str {
     if window.app.is_empty() {
-        window.title.clone()
+        &window.title
     } else {
-        window.app.clone()
+        &window.app
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Open,
+    /// What the host serves now.
+    Served,
+    Closed,
+}
+
+/// One choice: a tile with its first letter, its name, a line about it, and
+/// on the right a note, which can be an error.
+fn draw_row(
+    canvas: &mut Canvas<'_>,
+    area: Box2,
+    look: Look,
+    [name, detail]: [&str; 2],
+    (note, error): (&str, bool),
+) {
+    let (fill, frame, strong, weak, tile) = match look {
+        Look::Open => (PANEL, BORDER, TEXT, MUTED, BORDER),
+        Look::Served => (ACCENT, ACCENT, BG, BG, BG),
+        Look::Closed => (BG, BORDER, BORDER, BORDER, PANEL),
+    };
+    canvas.fill(area, fill);
+    canvas.frame(area, frame);
+    let inset = (area.h - TILE) / 2;
+    let square = Box2 {
+        x: area.x + inset,
+        y: area.y + inset,
+        w: TILE,
+        h: TILE,
+    };
+    canvas.fill(square, tile);
+    let letter = name.chars().next().map(String::from).unwrap_or_default();
+    let color = if look == Look::Closed { BORDER } else { ACCENT };
+    canvas.text(square.x + 11, square.y + 8, &letter, color, 3);
+
+    let left = square.x + TILE + 12;
+    let right = area.x + area.w - 12;
+    let note_width = note.len() * 12;
+    let note_color = if error && look != Look::Served {
+        ERROR
+    } else {
+        weak
+    };
+    canvas.text(right - note_width, area.y + 11, note, note_color, 2);
+    let gap = if note.is_empty() { 0 } else { 12 };
+    let name = shorten(name, (right - note_width - gap - left) / 12);
+    canvas.text(left, area.y + 11, &name, strong, 2);
+    let detail = shorten(detail, (right - left) / 12);
+    canvas.text(left, area.y + 32, &detail, weak, 2);
 }
 
 /// Cut `text` to `limit` characters, marking the cut.
@@ -374,22 +477,25 @@ fn shorten(text: &str, limit: usize) -> String {
 pub struct Notice([&'static str; 2]);
 
 impl Notice {
-    /// Where it is in a window of this size, and the size of its first
-    /// line's letters, which shrink in a narrow window.
-    fn layout(self, (width, height): (usize, usize)) -> (Box2, usize) {
-        let needed = |scale: usize| {
-            let first = self.0[0].len() * 6 * scale;
-            first.max(self.0[1].len() * 6) + 32
+    /// Where it is in a window of this size, and the size of each line's
+    /// letters, which shrink in a narrow window, the second line's first.
+    fn layout(self, (width, height): (usize, usize)) -> (Box2, [usize; 2]) {
+        let needed = |scales: [usize; 2]| {
+            let [first, second] = [0, 1].map(|line| self.0[line].len() * 6 * scales[line]);
+            first.max(second) + 32
         };
-        let scale = if needed(2) <= width { 2 } else { 1 };
-        let (w, h) = (needed(scale), 7 * scale + 49);
+        let scales = [[2, 2], [2, 1]]
+            .into_iter()
+            .find(|scales| needed(*scales) <= width)
+            .unwrap_or([1, 1]);
+        let (w, h) = (needed(scales), 7 * (scales[0] + scales[1]) + 42);
         let area = Box2 {
             x: width.saturating_sub(w) / 2,
             y: height.saturating_sub(h) / 2,
             w,
             h,
         };
-        (area, scale)
+        (area, scales)
     }
 
     pub fn area(self, size: (usize, usize)) -> Box2 {
@@ -397,27 +503,21 @@ impl Notice {
     }
 
     pub fn draw(self, canvas: &mut Canvas<'_>, size: (usize, usize)) {
-        let (area, scale) = self.layout(size);
+        let (area, scales) = self.layout(size);
         canvas.fill(area, BG);
         canvas.frame(area, ERROR);
-        let centered =
-            |text: &str, scale: usize| area.x + area.w.saturating_sub(text.len() * 6 * scale) / 2;
-        canvas.text(
-            centered(self.0[0], scale),
-            area.y + 16,
-            self.0[0],
-            TEXT,
-            scale,
-        );
-        let second = area.y + 16 + 7 * scale + 10;
-        canvas.text(centered(self.0[1], 1), second, self.0[1], MUTED, 1);
+        let mut y = area.y + 16;
+        for ((line, scale), color) in self.0.into_iter().zip(scales).zip([TEXT, MUTED]) {
+            let x = area.x + area.w.saturating_sub(line.len() * 6 * scale) / 2;
+            canvas.text(x, y, line, color, scale);
+            y += 7 * scale + 10;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::SETTINGS_PANEL;
 
     fn window(id: u32) -> HostWindow {
         HostWindow {
@@ -436,46 +536,125 @@ mod tests {
         })
     }
 
+    /// A picker in a viewer that shows eight windows at once.
     fn picker(windows: &[HostWindow]) -> WindowPicker {
         let mut picker = WindowPicker::default();
+        picker.resize((1280, 720));
         assert!(picker.update(Offer::Offered, None, windows.into()));
         picker.open();
         picker
     }
 
-    fn row(index: usize) -> (usize, usize) {
-        (ROW.x + 5, ROW.y + index * ROW_STEP + 5)
+    /// Click the window at `index`, below the desktop.
+    fn click_row(picker: &WindowPicker, index: usize) -> Option<Click> {
+        let area = picker.row_area(index + 1);
+        picker.click(area.x + 5, area.y + 5)
     }
 
-    fn click_row(picker: &WindowPicker, index: usize) -> Option<Click> {
-        let (x, y) = row(index);
-        picker.click(x, y)
+    fn click_button(picker: &WindowPicker, label: &str) -> Option<Click> {
+        let (area, ..) = picker
+            .scroll_buttons()
+            .find(|(_, shown, _)| *shown == label)?;
+        picker.click(area.x, area.y)
     }
 
     #[test]
     fn clicks_choose_the_window_drawn_there() {
         let windows: Vec<_> = (1..=30).map(window).collect();
         let mut picker = picker(&windows);
+        assert_eq!(picker.capacity(), 8);
         assert_eq!(click_row(&picker, 0), Some(Click::Choose(1)));
-        assert_eq!(click_row(&picker, 11), Some(Click::Choose(12)));
+        assert_eq!(click_row(&picker, 7), Some(Click::Choose(8)));
         // Between two rows, and below the last.
-        assert_eq!(picker.click(ROW.x + 5, ROW.y + ROW.h + 1), None);
-        assert_eq!(click_row(&picker, 12), None);
-        assert_eq!(picker.click(PREVIOUS.x, PREVIOUS.y), None);
-        assert_eq!(picker.click(NEXT.x, NEXT.y), Some(Click::Next));
-        picker.turn(1);
-        assert_eq!(click_row(&picker, 0), Some(Click::Choose(13)));
-        picker.turn(5);
-        assert_eq!(click_row(&picker, 5), Some(Click::Choose(30)));
-        assert_eq!(click_row(&picker, 6), None);
-        assert_eq!(picker.click(NEXT.x, NEXT.y), None);
-        assert_eq!(picker.click(PREVIOUS.x, PREVIOUS.y), Some(Click::Previous));
-        picker.turn(-9);
+        let area = picker.row_area(1);
+        assert_eq!(picker.click(area.x + 5, area.y + area.h + 1), None);
+        assert_eq!(click_row(&picker, 8), None);
+        assert_eq!(click_button(&picker, "PREV"), None);
+        assert_eq!(click_button(&picker, "NEXT"), Some(Click::Scroll(8)));
+        picker.scroll(8);
+        assert_eq!(click_row(&picker, 0), Some(Click::Choose(9)));
+        // The wheel moves by single windows.
+        picker.scroll(1);
+        assert_eq!(click_row(&picker, 0), Some(Click::Choose(10)));
+        // The last windows fill the list.
+        picker.scroll(99);
+        assert_eq!(click_row(&picker, 0), Some(Click::Choose(23)));
+        assert_eq!(click_row(&picker, 7), Some(Click::Choose(30)));
+        assert_eq!(click_button(&picker, "NEXT"), None);
+        assert_eq!(click_button(&picker, "PREV"), Some(Click::Scroll(-8)));
+        // One step back moves at once, however far it was scrolled past.
+        picker.scroll(-1);
+        assert_eq!(click_row(&picker, 0), Some(Click::Choose(22)));
+        // The desktop stays on top.
+        let desktop = picker.row_area(0);
+        assert_eq!(picker.click(desktop.x, desktop.y), Some(Click::Desktop));
+        picker.scroll(-99);
         assert_eq!(click_row(&picker, 0), Some(Click::Choose(1)));
-        assert_eq!(picker.click(BACK.x, BACK.y), Some(Click::Back));
         picker.close();
         assert!(!picker.is_open());
         assert_eq!(click_row(&picker, 0), None);
+    }
+
+    #[test]
+    fn the_list_adapts_to_the_viewer() {
+        let windows: Vec<_> = (1..=30).map(window).collect();
+        let mut picker = picker(&windows);
+        for size in [(1280, 720), (800, 500), (3840, 2160), (448, 400)] {
+            picker.resize(size);
+            let panel = picker.panel();
+            assert!(panel.x + panel.w <= size.0, "{size:?}");
+            assert!(panel.y + panel.h <= size.1, "{size:?}");
+            let last = picker.row_area(picker.capacity());
+            let (next, ..) = picker.scroll_buttons().last().unwrap();
+            assert!(last.y + last.h < next.y);
+            assert!(next.y + next.h < panel.y + panel.h);
+        }
+        // Scrolled to the end, a viewer that grows shows more windows.
+        picker.resize((800, 500));
+        picker.scroll(99);
+        picker.resize((1280, 1080));
+        assert_eq!(click_row(&picker, 11), Some(Click::Choose(30)));
+        // A short list takes only the room it needs.
+        let tall = picker.panel().h;
+        picker.update(Offer::Offered, None, [window(1)].into());
+        picker.open();
+        assert!(picker.panel().h < tall / 3);
+        picker.close();
+        assert_eq!(picker.panel().w, SETTINGS_PANEL.w);
+    }
+
+    #[test]
+    fn a_host_without_windows_has_nothing_to_click() {
+        for offer in [Offer::NotOffered, Offer::NeedsPassword] {
+            let mut picker = WindowPicker::default();
+            picker.update(offer, None, Arc::default());
+            picker.open();
+            let panel = picker.panel();
+            for y in (panel.y..panel.y + panel.h).step_by(5) {
+                assert_eq!(picker.click(panel.x + panel.w / 2, y), None);
+            }
+            // The reason fits the narrowest panel.
+            let blank = draw(&WindowPicker::default(), None);
+            assert!(draw(&picker, None) != blank);
+        }
+    }
+
+    /// The list drawn on a canvas a little wider than its panel, whose
+    /// pixels right of and below the rows must stay as they were.
+    fn draw(picker: &WindowPicker, displays: Option<ServedDisplays>) -> Vec<u32> {
+        let panel = picker.panel();
+        let (width, height) = (panel.x + panel.w + 40, panel.y + panel.h + 40);
+        let mut pixels = vec![0x123456; width * height];
+        picker.draw_list(&mut Canvas::new(&mut pixels, width, height), displays);
+        for (at, pixel) in pixels.iter().enumerate() {
+            let (x, y) = (at % width, at / width);
+            assert!(
+                *pixel == 0x123456
+                    || (x < panel.x + panel.w - MARGIN && y < panel.y + panel.h - MARGIN),
+                "drawn at {x}, {y}"
+            );
+        }
+        pixels
     }
 
     #[test]
@@ -569,27 +748,18 @@ mod tests {
             .map(|id| HostWindow { id, ..long.clone() })
             .collect();
         let mut picker = picker(&windows);
-        let size = (
-            SETTINGS_PANEL.x + SETTINGS_PANEL.w,
-            SETTINGS_PANEL.y + SETTINGS_PANEL.h,
-        );
-        for _ in 0..picker.pages() {
-            let mut pixels = vec![PANEL; size.0 * size.1];
-            picker.draw_list(&mut Canvas::new(&mut pixels, size.0, size.1));
-            picker.draw_button(&mut Canvas::new(&mut pixels, size.0, size.1));
-            for y in 0..size.1 {
-                // Nothing is drawn right of the rows.
-                let right = y * size.0 + CLOSE_SETTINGS.x + CLOSE_SETTINGS.w;
-                assert!(
-                    pixels[right..(y + 1) * size.0]
-                        .iter()
-                        .all(|pixel| *pixel == PANEL)
-                );
+        let displays = Some(ServedDisplays {
+            served: 1,
+            count: topvnc::MAX_SERVED_DISPLAYS,
+        });
+        for size in [(1280, 720), (448, 400), (1, 1)] {
+            picker.resize(size);
+            for _ in 0..4 {
+                draw(&picker, displays);
+                picker.scroll(20);
             }
-            picker.turn(1);
+            picker.scroll(-99);
         }
-        const { assert!(ROW.y + (ROWS_PER_PAGE - 1) * ROW_STEP + ROW.h < BACK.y) };
-        const { assert!(BACK.y + BACK.h <= SETTINGS_PANEL.y + SETTINGS_PANEL.h) };
         assert_eq!(shorten("abcdef", 6), "abcdef");
         assert_eq!(shorten("abcdefg", 6), "abc...");
         assert_eq!(shorten("กขคงจฉช", 5), "กข...");

@@ -140,7 +140,7 @@ The server shares the primary display unless `--display NUMBER` selects another 
 
 #### Sharing one app window
 
-Viewers of a Windows host can choose one open window with **F8 → App** and then receive only that window, with its menus and dialogs. There is nothing to set up on the host, but it must use a password: window titles can be private, so a host started with `--allow-insecure` does not offer them.
+Viewers of a Windows host can choose one open window with the on-screen **APPS** button, or **F8 → Apps**, and then receive only that window, with its menus and dialogs. There is nothing to set up on the host, but it must use a password: window titles can be private, so a host started with `--allow-insecure` does not offer them.
 
 - The choice is shared by every viewer, like the display, and the last request wins. The server always starts with its configured display.
 - Moving or resizing the window is followed. If it is minimized or closed, viewers keep its last image and are told why. The server never goes back to the desktop by itself: choose a display, or another window.
@@ -315,10 +315,10 @@ remain pending.
 | --- | --- |
 | Keyboard and mouse | Send input to the remote desktop, including the back and forward side buttons. |
 | Mouse lock | While the host hides its cursor (in a game), the pointer locks and every motion turns the camera. The title bar shows *locked (F8)*. |
-| **F8** or **F8 SETTINGS** | Open the in-session settings panel. This also releases a locked pointer, and the on-screen button hides while the pointer is locked. |
+| **F8** or **F8 SETTINGS** | Open the in-session settings panel. This also releases a locked pointer, and the on-screen buttons hide while the pointer is locked. |
+| **APPS** or F8 → Apps | Choose one open window on a Windows host and see only that window. The panel closes once the window is shown. **Full desktop**, at the top of the list, goes back to the display. The list marks what is shown now, minimized windows, which are restored when chosen, and windows the host could not capture. Use the mouse wheel or **PREV** and **NEXT** to scroll. The on-screen button is there only if the host offers its windows. Otherwise the tab says why: *Needs a host password* when connected without one, and *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
 | Window edges | Drag to resize the viewer. |
 | F8 → Display | Choose which host display to see, numbered as on the host, or **ALL** displays side by side. The highlighted button is what the host serves; the choice is shared by every viewer. Shows *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
-| F8 → App | Choose one open window on a Windows host and see only that window, or choose another one. Any **Display** button goes back. The list shows minimized windows, which are restored when chosen, and windows the host could not capture. Use the mouse wheel or **PREV** and **NEXT** to turn pages. Shows *Needs a host password* when connected without one, and *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
 | F8 → Served size | Drag from **25% to 100%** in 1% steps; release to request the size from an updated TopVNC host. |
 | Fit / 1:1 pixels | Scale the remote image to the window while preserving its aspect ratio, or show native pixels, centered and cropped when necessary. |
 | Zoom | Use **Ctrl + mouse wheel** to zoom around the pointer, up to **800×** on top of Fit or 1:1 pixels. On macOS, you can also pinch the trackpad. While zoomed, **Ctrl + left drag** pans, and the title shows the zoom. From 2 window pixels per remote pixel up, pixels are drawn sharp. **F8 → Fit** or **1:1 pixels** resets the zoom. |
@@ -330,7 +330,7 @@ remain pending.
 | Smooth motion / Immediate | Synchronize presentation to the display, or permit immediate presentation and tearing. Separate from Smooth/Sharp image scaling. |
 | Smooth / Sharp | Choose the scaling appearance. |
 | Game mouse: Auto lock / Off | **Off** never locks the pointer: the viewer stops offering relative motion and the server sends absolute positions. |
-| F8 button size | Adjust the on-screen settings button from 0.5× to 2.0×. |
+| F8 button size | Adjust the on-screen buttons from 0.5× to 2.0×. |
 | F8 → Debug | Toggle **DEBUG: OFF/ON**. Off by default: the title shows a shortened desktop name and rendered FPS. On shows the detailed performance counters. This does not enable input logging. |
 | Disconnect | Return to the connection form. |
 
@@ -338,9 +338,9 @@ remain pending.
 
 *Capture of the actual software-rendered F8 panel, generated with `examples/capture_session_ui.rs`; this is a renderer capture, not a live desktop screenshot.*
 
-![F8 window list with example apps, one of them minimized and one that cannot be captured](docs/images/topvnc-window-list.png)
+![The APPS tab with Full desktop and example apps: one shown now, one minimized, and one that cannot be captured](docs/images/topvnc-window-list.png)
 
-*The list behind **F8 → App**, drawn by the same example with made-up windows.*
+*The list behind **APPS**, drawn by the same example with made-up windows.*
 
 **Served size** was previously available only before starting the host. Both the viewer and host must run this updated build to change it through F8. The control reduces the pixels encoded and sent in the stream; **Fit image**, **1:1 pixels**, and **Smooth/Sharp** adjust local presentation. It does not change the host's display resolution. The percentage is shared by all viewers, and the last request wins. The slider previews the percentage while dragging and sends one request on release, avoiding capture restarts for every mouse movement. After release it follows the percentage published by the host. Older TopVNC hosts and third-party servers show a disabled served-size slider with **Requires an updated TopVNC host** and receive no scale commands. If the slider is disabled, update and restart the remote TopVNC host, then reconnect. If the entire **Served size** row is missing, restart the viewer using this branch's rebuilt executable. Older viewers without DesktopSize support may disconnect when another viewer changes the shared size.
 
@@ -555,7 +555,7 @@ with Ctrl+C. See [the preview guide](design/README.md) for controls and port opt
 | [`src/windows_server/app_window.rs`](src/windows_server/app_window.rs) | Lists, captures, and checks input for one app window on Windows hosts. |
 | [`src/app_windows.rs`](src/app_windows.rs) | Platform-neutral rules for a served app window: window numbers, drags, held buttons, and resize pacing. |
 | [`src/window_offer.rs`](src/window_offer.rs) | What the server tells viewers about the host's app windows. |
-| [`src/window_picker.rs`](src/window_picker.rs) | The viewer's window list in the F8 panel and its notices. |
+| [`src/window_picker.rs`](src/window_picker.rs) | The viewer's APPS tab, which lists the host's windows, and its notices. |
 | [`src/windows_service.rs`](src/windows_service.rs) | The optional TopVNC Host service and its SYSTEM agent, which serve the Windows lock and sign-in screens. |
 | [`src/host_service.rs`](src/host_service.rs) | The Service tab's status polling, install options taken from the Server tab, and port-conflict checks. |
 | [`src/service_pipe.rs`](src/service_pipe.rs) | Administrator approval for the service installer and the private pipe that passes it the password. |

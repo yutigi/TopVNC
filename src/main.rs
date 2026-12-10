@@ -2119,6 +2119,15 @@ fn clip(area: Box2, size: (usize, usize)) -> Option<Box2> {
     })
 }
 
+/// Open the APPS tab, asking the host for its windows if it offers them.
+fn open_apps(windows: &mut WindowPicker, writer: &InputWriter) -> std::io::Result<()> {
+    windows.open();
+    if windows.offered() {
+        writer.request_window_list()?;
+    }
+    Ok(())
+}
+
 /// Send `buttons` without motion: where the pointer is in absolute mode, or
 /// as a zero delta while it is locked.
 fn send_buttons(
@@ -2357,12 +2366,21 @@ fn run_session_inner(
         } else {
             Offer::NotOffered
         };
+        let choosing = windows.is_open();
         if windows.update(offer, writer.serve_window(), writer.host_windows()) {
+            if choosing && !windows.is_open() {
+                // The chosen window is live: show it.
+                settings_open = false;
+            }
             overlay_changed = true;
             redraw = true;
             title_changed = true;
         }
-        if settings_open && windows.is_open() && windows_listed.elapsed() >= WINDOW_LIST_REFRESH {
+        if settings_open
+            && windows.is_open()
+            && windows.offered()
+            && windows_listed.elapsed() >= WINDOW_LIST_REFRESH
+        {
             windows_listed = Instant::now();
             writer.request_window_list()?;
         }
@@ -2522,14 +2540,17 @@ fn run_session_inner(
                                 panning = Some(point);
                                 continue;
                             }
-                            let over_button = ui::open_settings_box(config.ui_scale)
-                                .contains(point.0.max(0.0) as usize, point.1.max(0.0) as usize);
+                            let (x, y) = (point.0.max(0.0) as usize, point.1.max(0.0) as usize);
+                            let (apps, settings) =
+                                ui::session_buttons(config.ui_scale, windows.offered());
+                            let over_button = settings.contains(x, y)
+                                || apps.is_some_and(|apps| apps.contains(x, y));
                             if locked || settings_open || ui_captured_mouse {
                                 continue;
                             }
                             if over_button {
-                                // The pointer left the remote image for the
-                                // settings button: release what it held there.
+                                // The pointer left the remote image for an
+                                // on-screen button: release what it held there.
                                 if buttons != 0 {
                                     buttons = 0;
                                     send_buttons(&writer, 0, false, last_pointer)?;
@@ -2573,7 +2594,7 @@ fn run_session_inner(
                                 dragging_ui_scale = false;
                                 continue;
                             }
-                            // Clicks on the settings panel or its button stay
+                            // Clicks on the settings panel or its buttons stay
                             // local; a locked pointer has no position to test.
                             if left && pressed && !locked {
                                 let at =
@@ -2585,29 +2606,41 @@ fn run_session_inner(
                                     let Some((x, y)) = at else {
                                         continue;
                                     };
-                                    if ui::CLOSE_SETTINGS.contains(x, y) {
+                                    if ui::close_session_panel(windows.panel()).contains(x, y) {
                                         settings_open = false;
                                         windows.close();
+                                    } else if ui::SESSION_SETTINGS.contains(x, y) {
+                                        windows.close();
+                                    } else if ui::SESSION_APPS.contains(x, y) {
+                                        if !windows.is_open() {
+                                            windows_listed = Instant::now();
+                                            open_apps(&mut windows, &writer)?;
+                                        }
                                     } else if windows.is_open() {
                                         match windows.click(x, y) {
                                             None => {}
-                                            Some(Click::Back) => windows.close(),
-                                            Some(Click::Previous) => windows.turn(-1),
-                                            Some(Click::Next) => windows.turn(1),
+                                            Some(Click::Scroll(by)) => windows.scroll(by),
+                                            Some(Click::Desktop) => {
+                                                if windows.served().is_some()
+                                                    && let Some(displays) = serve_display
+                                                {
+                                                    writer
+                                                        .request_serve_display(displays.served)?;
+                                                }
+                                                settings_open = false;
+                                                windows.close();
+                                            }
                                             // The host answers by announcing
                                             // what it serves, or marks the
                                             // window in the next list.
                                             Some(Click::Choose(id)) => {
                                                 writer.request_serve_window(id)?;
                                                 windows.requested(id);
+                                                // Live already: nothing to
+                                                // wait for.
+                                                settings_open = windows.is_open();
                                             }
                                         }
-                                    } else if window_picker::LIVE_WINDOW.contains(x, y)
-                                        && windows.offered()
-                                    {
-                                        windows.open();
-                                        windows_listed = Instant::now();
-                                        writer.request_window_list()?;
                                     } else if ui::LIVE_FIT.contains(x, y) {
                                         config.window_mode = WindowMode::Fit;
                                         zoom.reset();
@@ -2706,9 +2739,15 @@ fn run_session_inner(
                                     }
                                     continue;
                                 }
-                                if let Some((x, y)) = at
-                                    && ui::open_settings_box(config.ui_scale).contains(x, y)
-                                {
+                                let (apps, settings) =
+                                    ui::session_buttons(config.ui_scale, windows.offered());
+                                let on = |area: Box2| at.is_some_and(|(x, y)| area.contains(x, y));
+                                let on_apps = apps.is_some_and(on);
+                                if on_apps || on(settings) {
+                                    if on_apps {
+                                        windows_listed = Instant::now();
+                                        open_apps(&mut windows, &writer)?;
+                                    }
                                     settings_open = true;
                                     ui_captured_mouse = true;
                                     overlay_changed = true;
@@ -2760,7 +2799,7 @@ fn run_session_inner(
                             if settings_open {
                                 if windows.is_open() {
                                     let (up, _) = wheel.notches(delta, window.scale_factor());
-                                    windows.turn(-up.signum() as isize);
+                                    windows.scroll(-up as isize);
                                     overlay_changed = true;
                                     redraw = true;
                                 }
@@ -2891,6 +2930,8 @@ fn run_session_inner(
         options.occluded = occluded;
         options.serve_scale = dragging_serve_scale.or(serve_scale);
         options.serve_display = serve_display;
+        // Clicks are matched against the layout drawn last.
+        windows.resize(logical_size(&window));
         options.windows = windows.clone();
         options.zoom = zoom;
         renderer.update(options, overlay_changed || redraw)?;

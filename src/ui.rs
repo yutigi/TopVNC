@@ -2416,21 +2416,48 @@ fn status_message(canvas: &mut Canvas<'_>, message: &str, color: u32) {
     }
 }
 
-pub fn open_settings_box(scale: f32) -> Box2 {
+/// The on-screen buttons of the closed F8 panel: APPS, only while the host
+/// `offers_apps`, and the settings. They are in the order of the panel's
+/// tabs, so that a double click does not also change the tab.
+pub fn session_buttons(scale: f32, offers_apps: bool) -> (Option<Box2>, Box2) {
     let scale = scale.clamp(0.5, 2.0);
-    Box2 {
+    let scaled = |length: f32| (length * scale).round() as usize;
+    let first = Box2 {
         x: 12,
         y: 12,
-        w: (150.0 * scale).round() as usize,
-        h: (36.0 * scale).round() as usize,
-    }
+        w: scaled(80.0),
+        h: scaled(36.0),
+    };
+    let apps = offers_apps.then_some(first);
+    let settings = Box2 {
+        x: apps.map_or(first.x, |apps| apps.x + apps.w + scaled(8.0)),
+        w: scaled(150.0),
+        ..first
+    };
+    (apps, settings)
 }
-pub const CLOSE_SETTINGS: Box2 = Box2 {
-    x: 362,
+/// The F8 panel's tabs.
+pub const SESSION_APPS: Box2 = Box2 {
+    x: 24,
     y: 20,
     w: 72,
     h: 32,
 };
+pub const SESSION_SETTINGS: Box2 = Box2 {
+    x: 104,
+    y: 20,
+    w: 120,
+    h: 32,
+};
+/// The CLOSE button of an F8 panel, which is wider while it lists windows.
+pub fn close_session_panel(panel: Box2) -> Box2 {
+    Box2 {
+        x: panel.x + panel.w - 100,
+        y: 20,
+        w: 84,
+        h: 32,
+    }
+}
 pub const LIVE_SERVE_SLIDER: Box2 = Box2 {
     x: 24,
     y: 196,
@@ -2447,28 +2474,28 @@ pub fn live_serve_percent_from_x(x: usize) -> u8 {
 
 pub const LIVE_FIT: Box2 = Box2 {
     x: 24,
-    y: 86,
+    y: 98,
     w: 96,
     h: 38,
 };
 pub const LIVE_NATIVE: Box2 = Box2 {
     x: 128,
-    y: 86,
+    y: 98,
     w: 136,
     h: 38,
 };
 pub const LIVE_FULLSCREEN: Box2 = Box2 {
     x: 272,
-    y: 86,
+    y: 98,
     w: 144,
     h: 38,
 };
 /// The row of host display buttons: one per display, then ALL.
 const LIVE_DISPLAY_ROW: Box2 = Box2 {
     x: 118,
-    y: 128,
+    y: 142,
     w: 298,
-    h: 22,
+    h: 28,
 };
 const LIVE_DISPLAY_ALL_WIDTH: usize = 56;
 const LIVE_DISPLAY_GAP: usize = 6;
@@ -2627,7 +2654,7 @@ fn slider_x(scale: f32) -> usize {
 pub const SETTINGS_PANEL: Box2 = Box2 {
     x: 8,
     y: 8,
-    w: 432,
+    w: 424,
     h: 694,
 };
 
@@ -2667,28 +2694,35 @@ pub fn overlay(
     security: &ViewerSecurity,
 ) {
     if !open {
-        let area = open_settings_box(config.ui_scale);
         let text_scale = (2.0 * config.ui_scale).round().clamp(1.0, 4.0) as usize;
-        let text_width = 11 * 6 * text_scale;
-        canvas.fill(area, PANEL);
-        canvas.frame(area, BORDER);
-        canvas.text(
-            area.x + area.w.saturating_sub(text_width) / 2,
-            area.y + area.h.saturating_sub(7 * text_scale) / 2,
-            "F8 SETTINGS",
-            TEXT,
-            text_scale,
-        );
+        let mut button = |area: Box2, label: &str, fill, frame, text| {
+            canvas.fill(area, fill);
+            canvas.frame(area, frame);
+            canvas.text(
+                area.x + area.w.saturating_sub(label.len() * 6 * text_scale) / 2,
+                area.y + area.h.saturating_sub(7 * text_scale) / 2,
+                label,
+                text,
+                text_scale,
+            );
+        };
+        let (apps, settings) = session_buttons(config.ui_scale, windows.offered());
+        if let Some(apps) = apps {
+            button(apps, "APPS", ACCENT, ACCENT, BG);
+        }
+        button(settings, "F8 SETTINGS", PANEL, BORDER, TEXT);
         return;
     }
-    canvas.fill(SETTINGS_PANEL, BG);
-    canvas.frame(SETTINGS_PANEL, ACCENT);
+    let panel = windows.panel();
+    canvas.fill(panel, BG);
+    canvas.frame(panel, ACCENT);
+    canvas.button(SESSION_APPS, "APPS", windows.is_open());
+    canvas.button(SESSION_SETTINGS, "SETTINGS", !windows.is_open());
+    canvas.button(close_session_panel(panel), "CLOSE", false);
     if windows.is_open() {
-        windows.draw_list(canvas);
+        windows.draw_list(canvas, serve_display);
         return;
     }
-    canvas.text(24, 28, "SESSION SETTINGS", TEXT, 3);
-    canvas.button(CLOSE_SETTINGS, "CLOSE", false);
     let label_right = (SETTINGS_PANEL.x + SETTINGS_PANEL.w - 16).min(canvas.width);
     let (label, color) = match security {
         ViewerSecurity::Unencrypted => ("TCP / UNENCRYPTED".into(), ERROR),
@@ -2702,8 +2736,8 @@ pub fn overlay(
             MUTED,
         ),
     };
-    canvas.text(24, 52, &label, color, 1);
-    canvas.text(24, 62, "WINDOW", ACCENT, 2);
+    canvas.text(24, 60, &label, color, 1);
+    canvas.text(24, 76, "WINDOW", ACCENT, 2);
     canvas.button(LIVE_FIT, "FIT", config.window_mode != WindowMode::Native);
     canvas.button(
         LIVE_NATIVE,
@@ -2712,7 +2746,7 @@ pub fn overlay(
     );
     canvas.button(LIVE_FULLSCREEN, "FULL SCREEN", false);
     // The host display is shared by every viewer, like the served size.
-    canvas.text(24, LIVE_DISPLAY_ROW.y + 4, "DISPLAY", ACCENT, 2);
+    canvas.text(24, LIVE_DISPLAY_ROW.y + 7, "DISPLAY", ACCENT, 2);
     match serve_display {
         Some(displays) => {
             for (area, display) in live_display_buttons(displays) {
@@ -2728,13 +2762,12 @@ pub fn overlay(
         // Older hosts, third-party servers, and macOS hosts do not offer it.
         None => canvas.text(
             LIVE_DISPLAY_ROW.x,
-            LIVE_DISPLAY_ROW.y + 8,
+            LIVE_DISPLAY_ROW.y + 11,
             "NOT OFFERED BY THIS HOST",
             MUTED,
             1,
         ),
     }
-    windows.draw_button(canvas);
     canvas.text(24, 178, "SERVED SIZE", ACCENT, 2);
     let color = if serve_scale.is_some() {
         ACCENT
@@ -3164,11 +3197,27 @@ mod tests {
             state.key(&mut config, KeyCode::Tab);
             assert!(state.focus == Some(expected));
         }
-        let small = open_settings_box(0.5);
-        let large = open_settings_box(2.0);
+        let (_, small) = session_buttons(0.5, false);
+        let (_, large) = session_buttons(2.0, false);
         assert!(large.w > small.w && large.h > small.h);
         assert!(!small.contains(large.x + large.w - 1, large.y + large.h - 1));
         assert!(large.contains(large.x + large.w - 1, large.y + large.h - 1));
+        // The APPS button is there only if offered, and moves the other one.
+        for scale in [0.5, 1.0, 1.3, 2.0] {
+            let (none, alone) = session_buttons(scale, false);
+            assert!(none.is_none());
+            let (apps, settings) = session_buttons(scale, true);
+            let apps = apps.unwrap();
+            assert_eq!((apps.x, apps.y, apps.h), (alone.x, alone.y, alone.h));
+            assert!(apps.x + apps.w < settings.x);
+            let text_scale = (2.0 * scale).round() as usize;
+            assert!("APPS".len() * 6 * text_scale <= apps.w, "{scale}");
+        }
+        // At the usual size, a double click stays in the tab it opened.
+        let (apps, settings) = session_buttons(1.0, true);
+        let apps = apps.unwrap();
+        assert!(apps.x + apps.w <= SESSION_SETTINGS.x);
+        assert!(settings.x >= SESSION_APPS.x + SESSION_APPS.w);
         assert_eq!(scale_from_slider_x(0), 0.5);
         assert_eq!(scale_from_slider_x(usize::MAX), 2.0);
         assert!((scale_from_slider_x((SLIDER_LEFT + SLIDER_RIGHT) / 2) - 1.25).abs() < 0.01);
@@ -3340,7 +3389,6 @@ mod tests {
 
     #[test]
     fn f8_display_buttons_fit_the_row_and_map_clicks() {
-        use crate::window_picker::LIVE_WINDOW;
         for count in 1..=topvnc::MAX_SERVED_DISPLAYS {
             let displays = ServedDisplays { served: 1, count };
             let buttons = live_display_buttons(displays);
@@ -3380,11 +3428,26 @@ mod tests {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
             assert!(area.y + area.h < LIVE_DISPLAY_ROW.y);
         }
-        // The app window's row is below, above the served size.
-        const { assert!(LIVE_DISPLAY_ROW.y + LIVE_DISPLAY_ROW.h < LIVE_WINDOW.y) };
-        const { assert!(LIVE_WINDOW.y + LIVE_WINDOW.h < 178) };
+        // The served size is below.
+        const { assert!(LIVE_DISPLAY_ROW.y + LIVE_DISPLAY_ROW.h < 178) };
         // "DISPLAY" ends before the first button.
         const { assert!(24 + "DISPLAY".len() * 12 < LIVE_DISPLAY_ROW.x) };
+    }
+
+    #[test]
+    fn f8_tabs_and_close_fit_the_panel() {
+        let close = close_session_panel(SETTINGS_PANEL);
+        for (area, label) in [
+            (SESSION_APPS, "APPS"),
+            (SESSION_SETTINGS, "SETTINGS"),
+            (close, "CLOSE"),
+        ] {
+            assert!(12 + label.len() * 12 <= area.w, "{label} overflows");
+            assert!(area.y + area.h < 60);
+        }
+        const { assert!(SESSION_APPS.x + SESSION_APPS.w < SESSION_SETTINGS.x) };
+        assert!(SESSION_SETTINGS.x + SESSION_SETTINGS.w < close.x);
+        assert!(close.x + close.w < SETTINGS_PANEL.x + SETTINGS_PANEL.w);
     }
 
     #[test]

@@ -313,16 +313,19 @@ fn render_loop(
             size: logical,
             layer: presenter.layer(logical.0 as u32, logical.1 as u32),
         });
-        let area = if options.open {
-            Some(ui::SETTINGS_PANEL)
+        let (area, apps_area) = if options.open {
+            (Some(options.windows.panel()), None)
         } else if options.locked {
-            None
+            (None, None)
         } else {
-            Some(ui::open_settings_box(options.ui_scale))
-        }
-        .and_then(|area| clip(area, logical));
+            let (apps, settings) = ui::session_buttons(options.ui_scale, options.windows.offered());
+            (Some(settings), apps)
+        };
+        let area = area.and_then(|area| clip(area, logical));
+        let apps_area = apps_area.and_then(|area| clip(area, logical));
         let notice = options.windows.notice();
         let notice_area = notice.and_then(|notice| clip(notice.area(logical), logical));
+        let overlay_areas = [notice_area, area, apps_area];
         // The overlay is small; do not upload it on every incoming game frame.
         if redraw {
             let mut canvas = Canvas::new(&mut overlay.pixels, logical.0, logical.1);
@@ -341,7 +344,7 @@ fn render_loop(
                     security,
                 );
             }
-            for area in [notice_area, area].into_iter().flatten() {
+            for area in overlay_areas.into_iter().flatten() {
                 overlay
                     .layer
                     .upload(&overlay.pixels, logical.0, area.x, area.y, area.w, area.h);
@@ -355,7 +358,7 @@ fn render_loop(
                 height as f64 * scale,
             ]
         };
-        let mut draws = Vec::with_capacity(3);
+        let mut draws = Vec::with_capacity(1 + overlay_areas.len());
         if let Some((target, source)) = options.zoom.draw(options.window_mode, remote, logical) {
             let [x, y, width, height] = target;
             draws.push(Draw {
@@ -379,7 +382,7 @@ fn render_loop(
                 smooth: options.quality == Quality::Smooth,
             });
         }
-        for area in [notice_area, area].into_iter().flatten() {
+        for area in overlay_areas.into_iter().flatten() {
             draws.push(Draw {
                 layer: &overlay.layer,
                 target: physical(area.x, area.y, area.w, area.h),

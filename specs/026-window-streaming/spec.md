@@ -7,7 +7,7 @@ Requested in [issue #40](https://github.com/yutigi/TopVNC/issues/40): from the v
 This covers:
 
 - **Windows hosts:** list the open windows, capture one of them, and send input to it.
-- **Native viewer:** choose a window in the F8 panel, next to the display choices.
+- **Native viewer:** choose a window with an on-screen button or in the F8 panel.
 
 Out of scope for now:
 
@@ -71,10 +71,15 @@ The viewer sees only the selected window, so input must not reach another one.
 
 ## Native viewer
 
-- F8 gets an **App** row below **Display**. Its button shows the served window or **Choose window**, and opens the list in the same panel: app name and title, twelve per page. The list refreshes while it is open.
-- Display buttons are not highlighted while a window is served. Any of them switches back.
+Choosing a window is a main feature, so it is one click away. The first version had a thin **App** row among the F8 settings, with titles in the smallest type, and was hard to find and to read.
+
+- An on-screen **APPS** button, in the accent color, is left of **F8 SETTINGS** while the host offers windows. It hides with it while the pointer is locked.
+- The F8 panel has two tabs, **APPS** and **SETTINGS**. The APPS button opens the first. F8 and F8 SETTINGS open the second.
+- APPS lists **Full desktop** and then the windows, each with its first letter, app name, and title. What is served is highlighted. The panel is up to 720 pixels wide and shows 2 to 12 windows, depending on the viewer's size. The mouse wheel scrolls by single windows, and **Full desktop** stays on top. The list refreshes while it is open.
+- The panel closes when the chosen window is live. If the host cannot capture the window, the panel stays open and the list says so.
+- Display buttons in SETTINGS are not highlighted while a window is served. Any of them switches back, like **Full desktop**, which returns to the display served before.
 - While the window is not live, a notice over the picture and the title say why.
-- Hosts that do not offer windows show *Not offered by this host*. Connections without a password show *Needs a host password*.
+- For hosts that do not offer windows, APPS says *Not offered by this host*. For connections without a password, it says *Needs a host password*.
 
 ## Acceptance criteria
 
@@ -102,7 +107,8 @@ Checked on one computer with Windows 11 build 26200. The live tests are ignored 
 | Clicks, keys, and dragging from a viewer, with the window behind others, and drop-down lists in the picture | `viewers_choose_and_control_one_window` | **Not run yet** |
 | Bandwidth and FPS against the display | `one_window_is_measured_against_its_display` | **Not run yet** |
 | Input-to-display latency against the display | `input_latency_is_measured_for_one_window_and_its_display` | **Not run yet** |
-| Clicking through the list in a running viewer, and real apps and games | By hand | **Not done yet** |
+| The APPS button, both tabs, scrolling, choosing a window, going back to the desktop, and the notice for a closed window, in a running viewer | Mouse messages posted to the viewer, connected to a synthetic host with made-up windows, and screenshots of it | Passed |
+| Real apps and games | By hand | **Not done yet** |
 
 The three tests that were not run cover the desktop, and two of them also take the keyboard focus. They wait until nobody has used the computer for a few minutes (`TOPVNC_TEST_IDLE_SECONDS` changes that). Run one at a time, the measurements in release mode:
 
@@ -124,4 +130,5 @@ Checked on Windows 11 build 26200, with a small test program before implementati
 - After a resize, recreating the frame pool delivers nothing until the app draws again. A new capture session delivers a full frame at once.
 - The Windows Runtime must stay loaded for the life of the process. Initializing it per thread let it unload between captures, which crashed the host after a few of them.
 - `GetWindowTextW` waits for the window's thread if the window belongs to the same process. The host lists TopVNC's own window too, so it reads titles with `InternalGetWindowText`.
+- The viewer's presenter kept one position per layer, so of several parts of the overlay only the last was drawn. The notice for a window that is not live was therefore missing while the settings button was visible. Each draw now has its own position.
 - `GraphicsCaptureItem.Closed` did not fire within 0.5 seconds of destroying the window, so the host checks the window itself.
