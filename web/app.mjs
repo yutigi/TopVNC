@@ -143,6 +143,23 @@ function captureStatusText(status) {
   }
 }
 
+// What the viewer says while the app window that is served instead of a
+// display is not live, by WindowState code (crates/topvnc-web/src/lib.rs); 0
+// is a display and 1 a live window.
+function windowStateText(state) {
+  switch (state) {
+    case 0:
+    case 1:
+      return "";
+    case 2:
+      return "The app window you are seeing is minimized or hidden on the host. The last picture stays until it is shown again. To see the desktop, choose a display in the session settings.";
+    case 3:
+      return "The app window you were seeing was closed on the host. To see the desktop, choose a display in the session settings.";
+    default:
+      return "The host cannot capture the app window right now. The last picture stays until capture resumes.";
+  }
+}
+
 // What the viewer says while the host rejects remote input, by InputStatus
 // code (crates/topvnc-rfb/src/lib.rs); 0 means input is accepted.
 function inputStatusText(status) {
@@ -156,14 +173,15 @@ function inputStatusText(status) {
   }
 }
 
-// The host's last announced capture and input status codes.
-const hostState = { capture: 0, input: 0 };
+// The host's last announced capture, input, and app window status codes.
+const hostState = { capture: 0, input: 0, window: 0 };
 
-function showHostStatus({ capture = hostState.capture, input = hostState.input } = {}) {
-  Object.assign(hostState, { capture, input });
+function showHostStatus({ capture = hostState.capture, input = hostState.input, window = hostState.window } = {}) {
+  Object.assign(hostState, { capture, input, window });
   // A screen the host cannot share, such as its lock screen, also explains
-  // rejected input, so it takes precedence.
-  const captureText = captureStatusText(capture);
+  // rejected input, so it takes precedence. Hosts also report a window that
+  // is not live as a capture that is not; the window's state says why.
+  const captureText = windowStateText(window) || captureStatusText(capture);
   const text = captureText || inputStatusText(input);
   hostStatus.textContent = text;
   hostStatus.hidden = !text;
@@ -470,7 +488,9 @@ function updateCursor() {
 }
 
 // Hosts that do not offer a control say so, as in the desktop app.
-function showCapabilities({ serveScale, displays }) {
+function showCapabilities({ serveScale, displays, window = 0 }) {
+  if (window !== hostState.window) showHostStatus({ window });
+  $("#serve-window-note").hidden = !window;
   for (const element of [$("#serve-scale"), $("#serve-scale-ends")]) element.hidden = !serveScale;
   $("#serve-scale-missing").hidden = Boolean(serveScale);
   showServeScale(serveScale);
@@ -481,7 +501,8 @@ function showCapabilities({ serveScale, displays }) {
     const [served, count] = displays;
     // Each display from 1, then all of them (0).
     const choices = [...Array(count).keys()].map((index) => index + 1).concat(0);
-    display.replaceChildren(...choices.map((number) => displayChoice(number, served)));
+    // While an app window is served, no display is, and any can be chosen.
+    display.replaceChildren(...choices.map((number) => displayChoice(number, window ? undefined : served)));
   }
 }
 

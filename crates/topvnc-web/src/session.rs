@@ -343,6 +343,12 @@ impl ClientSession {
                     running.input.set_serve_display(displays);
                     events |= EVENT_CAPABILITIES;
                 }
+                ServerMessage::ServeWindow(served) => {
+                    running.input.set_serve_window(served);
+                    events |= EVENT_CAPABILITIES;
+                }
+                // Only sent on request, and the page has no list to show.
+                ServerMessage::WindowList(_) => {}
                 ServerMessage::CaptureStatus(status) => {
                     if running.input.capture_status() != status {
                         running.input.set_capture_status(status);
@@ -607,6 +613,15 @@ impl ClientSession {
     pub fn served_displays(&self) -> Option<topvnc_rfb::ServedDisplays> {
         match &self.phase {
             Phase::Running(running) => running.input.serve_display(),
+            _ => None,
+        }
+    }
+
+    /// The app window another viewer chose, or `None` while the host serves
+    /// a display.
+    pub fn served_window(&self) -> Option<topvnc_rfb::ServedWindow> {
+        match &self.phase {
+            Phase::Running(running) => running.input.serve_window(),
             _ => None,
         }
     }

@@ -4,18 +4,19 @@ use crate::desktop_host::{
 };
 use crate::helpers::{Helper, HelperForm, HelperRuntime};
 use crate::web_access::runtime::{Row, RowState, WebRuntime};
+use crate::window_picker::WindowPicker;
 use topvnc::presentation::MotionPresentation;
 use topvnc::{PerformanceMode, ServedDisplays, UpdatePriority};
 use winit::keyboard::KeyCode;
 
 pub const BG: u32 = 0x0b1020;
-const PANEL: u32 = 0x172238;
+pub const PANEL: u32 = 0x172238;
 const FIELD: u32 = 0x101a2c;
-const BORDER: u32 = 0x344761;
-const TEXT: u32 = 0xeaf2ff;
-const MUTED: u32 = 0x9eafc5;
-const ACCENT: u32 = 0x54d6ba;
-const ERROR: u32 = 0xff8b8b;
+pub const BORDER: u32 = 0x344761;
+pub const TEXT: u32 = 0xeaf2ff;
+pub const MUTED: u32 = 0x9eafc5;
+pub const ACCENT: u32 = 0x54d6ba;
+pub const ERROR: u32 = 0xff8b8b;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowMode {
@@ -2465,9 +2466,9 @@ pub const LIVE_FULLSCREEN: Box2 = Box2 {
 /// The row of host display buttons: one per display, then ALL.
 const LIVE_DISPLAY_ROW: Box2 = Box2 {
     x: 118,
-    y: 130,
+    y: 128,
     w: 298,
-    h: 38,
+    h: 22,
 };
 const LIVE_DISPLAY_ALL_WIDTH: usize = 56;
 const LIVE_DISPLAY_GAP: usize = 6;
@@ -2662,6 +2663,7 @@ pub fn overlay(
     open: bool,
     serve_scale: Option<u8>,
     serve_display: Option<ServedDisplays>,
+    windows: &WindowPicker,
     security: &ViewerSecurity,
 ) {
     if !open {
@@ -2681,6 +2683,10 @@ pub fn overlay(
     }
     canvas.fill(SETTINGS_PANEL, BG);
     canvas.frame(SETTINGS_PANEL, ACCENT);
+    if windows.is_open() {
+        windows.draw_list(canvas);
+        return;
+    }
     canvas.text(24, 28, "SESSION SETTINGS", TEXT, 3);
     canvas.button(CLOSE_SETTINGS, "CLOSE", false);
     let label_right = (SETTINGS_PANEL.x + SETTINGS_PANEL.w - 16).min(canvas.width);
@@ -2706,7 +2712,7 @@ pub fn overlay(
     );
     canvas.button(LIVE_FULLSCREEN, "FULL SCREEN", false);
     // The host display is shared by every viewer, like the served size.
-    canvas.text(24, 142, "DISPLAY", ACCENT, 2);
+    canvas.text(24, LIVE_DISPLAY_ROW.y + 4, "DISPLAY", ACCENT, 2);
     match serve_display {
         Some(displays) => {
             for (area, display) in live_display_buttons(displays) {
@@ -2714,18 +2720,21 @@ pub fn overlay(
                     0 => "ALL".to_string(),
                     number => number.to_string(),
                 };
-                canvas.button(area, &label, display == displays.served);
+                // No display is served while an app window is.
+                let served = windows.served().is_none() && display == displays.served;
+                canvas.button(area, &label, served);
             }
         }
         // Older hosts, third-party servers, and macOS hosts do not offer it.
         None => canvas.text(
             LIVE_DISPLAY_ROW.x,
-            LIVE_DISPLAY_ROW.y + 16,
+            LIVE_DISPLAY_ROW.y + 8,
             "NOT OFFERED BY THIS HOST",
             MUTED,
             1,
         ),
     }
+    windows.draw_button(canvas);
     canvas.text(24, 178, "SERVED SIZE", ACCENT, 2);
     let color = if serve_scale.is_some() {
         ACCENT
@@ -2904,7 +2913,15 @@ fn glyph(c: char) -> [u8; 7] {
         '%' => [24, 25, 2, 4, 8, 19, 3],
         '.' => [0, 0, 0, 0, 0, 12, 12],
         ':' => [0, 12, 12, 0, 12, 12, 0],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
+        // Window titles use typographic characters.
+        '-' | '–' | '—' => [0, 0, 0, 31, 0, 0, 0],
+        '|' => [4, 4, 4, 4, 4, 4, 4],
+        '#' => [10, 10, 31, 10, 31, 10, 10],
+        '@' => [14, 17, 23, 21, 23, 16, 14],
+        ';' => [0, 12, 12, 0, 12, 12, 8],
+        '~' => [0, 0, 8, 21, 2, 0, 0],
+        '•' | '·' => [0, 0, 0, 12, 12, 0, 0],
+        '…' => [0, 0, 0, 0, 0, 21, 21],
         '_' => [0, 0, 0, 0, 0, 0, 31],
         '/' => [1, 1, 2, 4, 8, 16, 16],
         '\\' => [16, 16, 8, 4, 2, 1, 1],
@@ -2919,8 +2936,8 @@ fn glyph(c: char) -> [u8; 7] {
         ',' => [0, 0, 0, 0, 12, 12, 8],
         '+' => [0, 4, 4, 31, 4, 4, 0],
         '&' => [12, 18, 20, 8, 21, 18, 13],
-        '\'' => [4, 4, 8, 0, 0, 0, 0],
-        '"' => [10, 10, 0, 0, 0, 0, 0],
+        '\'' | '‘' | '’' => [4, 4, 8, 0, 0, 0, 0],
+        '"' | '“' | '”' => [10, 10, 0, 0, 0, 0, 0],
         '<' => [2, 4, 8, 16, 8, 4, 2],
         '>' | '→' => [8, 4, 2, 1, 2, 4, 8],
         ' ' => [0; 7],
@@ -3323,6 +3340,7 @@ mod tests {
 
     #[test]
     fn f8_display_buttons_fit_the_row_and_map_clicks() {
+        use crate::window_picker::LIVE_WINDOW;
         for count in 1..=topvnc::MAX_SERVED_DISPLAYS {
             let displays = ServedDisplays { served: 1, count };
             let buttons = live_display_buttons(displays);
@@ -3362,7 +3380,9 @@ mod tests {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
             assert!(area.y + area.h < LIVE_DISPLAY_ROW.y);
         }
-        const { assert!(LIVE_DISPLAY_ROW.y + LIVE_DISPLAY_ROW.h < LIVE_SERVE_SLIDER.y) };
+        // The app window's row is below, above the served size.
+        const { assert!(LIVE_DISPLAY_ROW.y + LIVE_DISPLAY_ROW.h < LIVE_WINDOW.y) };
+        const { assert!(LIVE_WINDOW.y + LIVE_WINDOW.h < 178) };
         // "DISPLAY" ends before the first button.
         const { assert!(24 + "DISPLAY".len() * 12 < LIVE_DISPLAY_ROW.x) };
     }

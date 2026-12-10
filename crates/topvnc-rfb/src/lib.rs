@@ -12,6 +12,7 @@
 mod decode;
 mod framebuffer;
 mod handshake;
+mod host_windows;
 mod input;
 pub mod messages;
 pub mod protocol;
@@ -21,11 +22,14 @@ pub mod tight;
 pub use decode::{Decoded, RectDecoder};
 pub use framebuffer::{DamageRect, Framebuffer, validate_framebuffer_size};
 pub use handshake::{ClientHandshake, HandshakeStatus, negotiate, negotiate_with_encoding};
-pub use input::InputState;
+pub use host_windows::{
+    HostWindow, ServedWindow, WindowState, window_list_message, window_status_fields,
+};
+pub use input::{InputState, WindowRequest, parse_window_request};
 pub use protocol::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
     BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, MAX_FRAMEBUFFER_DIMENSION,
-    MAX_FRAMEBUFFER_PIXELS, MAX_SERVED_DISPLAYS,
+    MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS,
 };
 pub use reader::{MessageReader, Rect, ServerMessage};
 
@@ -33,7 +37,7 @@ use protocol::{
     CAPTURE_STATUS_ENCODING, CLIENT_TIGHT_COMPRESS_LEVEL, CONTINUOUS_UPDATES_ENCODING,
     DESKTOP_SIZE_ENCODING, EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_ENCODING, INPUT_STATUS_ENCODING,
     POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
-    ZLIB_ENCODING,
+    SERVE_WINDOW_ENCODING, ZLIB_ENCODING,
 };
 use std::io;
 
@@ -184,6 +188,7 @@ impl Encoding {
             DESKTOP_SIZE_ENCODING,
             SERVE_SCALE_ENCODING,
             SERVE_DISPLAY_ENCODING,
+            SERVE_WINDOW_ENCODING,
             CAPTURE_STATUS_ENCODING,
             INPUT_STATUS_ENCODING,
         ]);

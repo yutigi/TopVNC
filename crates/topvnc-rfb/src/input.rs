@@ -7,14 +7,50 @@ use crate::invalid;
 use crate::messages::{fence_message, key_event, pointer_event, set_encodings_message};
 use crate::protocol::{
     FENCE_REQUEST, MAX_RELATIVE_DELTA, MAX_SERVED_DISPLAYS, POINTER_MOTION_CHANGE_ENCODING,
-    RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE, SERVE_SCALE_FENCE,
+    RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE, SERVE_SCALE_FENCE, SERVE_WINDOW_FENCE,
 };
-use crate::{CaptureStatus, InputStatus, ServedDisplays};
+use crate::{CaptureStatus, HostWindow, InputStatus, ServedDisplays, ServedWindow};
 use std::io;
+use std::sync::Arc;
 
 /// Keys tracked for [`InputState::release_all`]; more held at once are sent
 /// but not tracked.
 const MAX_HELD_KEYS: usize = 64;
+
+/// What a viewer asks about the host's app windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRequest {
+    /// Send the window list.
+    List,
+    /// Serve the window with this number instead of a display.
+    Serve(u32),
+}
+
+impl WindowRequest {
+    fn payload(self) -> Vec<u8> {
+        let mut payload = SERVE_WINDOW_FENCE.to_vec();
+        match self {
+            Self::List => payload.push(0),
+            Self::Serve(id) => {
+                payload.push(1);
+                payload.extend_from_slice(&id.to_be_bytes());
+            }
+        }
+        payload
+    }
+}
+
+/// Read a window request from a Fence payload after its
+/// [`SERVE_WINDOW_FENCE`] prefix, or `None` when it is malformed.
+pub fn parse_window_request(value: &[u8]) -> Option<WindowRequest> {
+    match *value {
+        [0] => Some(WindowRequest::List),
+        [1, a, b, c, d] => Some(u32::from_be_bytes([a, b, c, d]))
+            .filter(|id| *id != 0)
+            .map(WindowRequest::Serve),
+        _ => None,
+    }
+}
 
 pub struct InputState {
     /// The encodings advertised at the handshake.
@@ -27,6 +63,11 @@ pub struct InputState {
     extended_buttons: bool,
     serve_scale: Option<u8>,
     serve_display: Option<ServedDisplays>,
+    /// The app window served, or `None` inside while a display is; `None`
+    /// outside until the host offers its windows.
+    serve_window: Option<Option<ServedWindow>>,
+    /// The host's windows as last listed.
+    host_windows: Arc<[HostWindow]>,
     capture_status: CaptureStatus,
     input_status: InputStatus,
     /// The last absolute position sent.
@@ -45,6 +86,8 @@ impl InputState {
             extended_buttons: false,
             serve_scale: None,
             serve_display: None,
+            serve_window: None,
+            host_windows: Arc::default(),
             capture_status: CaptureStatus::Live,
             input_status: InputStatus::Accepted,
             position: (0, 0),
@@ -252,6 +295,45 @@ impl InputState {
         out.extend_from_slice(&fence_message(FENCE_REQUEST, &payload));
         Ok(())
     }
+
+    /// Whether the host offers its app windows.
+    pub fn offers_windows(&self) -> bool {
+        self.serve_window.is_some()
+    }
+
+    /// The app window the host serves, or `None` while it serves a display.
+    pub fn serve_window(&self) -> Option<ServedWindow> {
+        self.serve_window.flatten()
+    }
+
+    pub fn set_serve_window(&mut self, served: Option<ServedWindow>) {
+        self.serve_window = Some(served);
+    }
+
+    /// The host's app windows as last listed, frontmost first; empty until
+    /// the host answers a [`WindowRequest::List`].
+    pub fn host_windows(&self) -> Arc<[HostWindow]> {
+        Arc::clone(&self.host_windows)
+    }
+
+    pub fn set_host_windows(&mut self, windows: Vec<HostWindow>) {
+        if *self.host_windows != *windows {
+            self.host_windows = windows.into();
+        }
+    }
+
+    /// Ask the host for its app windows, or to serve one. The window served
+    /// is shared by every viewer; a display request switches back.
+    pub fn request_window(&self, request: WindowRequest, out: &mut Vec<u8>) -> io::Result<()> {
+        if request == WindowRequest::Serve(0) {
+            return Err(invalid("invalid window number"));
+        }
+        if !self.offers_windows() {
+            return Err(invalid("server does not offer its windows"));
+        }
+        out.extend_from_slice(&fence_message(FENCE_REQUEST, &request.payload()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +373,44 @@ mod tests {
         out.clear();
         input.release_all(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn window_requests_need_an_offer_and_a_window_number() {
+        let mut input = state();
+        let mut out = Vec::new();
+        for request in [WindowRequest::List, WindowRequest::Serve(1)] {
+            assert!(input.request_window(request, &mut out).is_err());
+        }
+        input.set_serve_window(None);
+        assert!(input.offers_windows());
+        assert_eq!(input.serve_window(), None);
+        assert!(
+            input
+                .request_window(WindowRequest::Serve(0), &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+        for request in [WindowRequest::List, WindowRequest::Serve(0x0102_0304)] {
+            out.clear();
+            input.request_window(request, &mut out).unwrap();
+            let payload = request.payload();
+            assert_eq!(out, fence_message(FENCE_REQUEST, &payload));
+            let value = payload.strip_prefix(SERVE_WINDOW_FENCE).unwrap();
+            assert_eq!(parse_window_request(value), Some(request));
+        }
+        for malformed in [
+            &[][..],
+            &[0, 0],
+            &[1],
+            &[1, 0, 0, 1],
+            &[1, 0, 0, 0, 0],
+            &[1, 0, 0, 0, 1, 0],
+            &[2],
+            &[2, 0, 0, 0, 1],
+        ] {
+            assert_eq!(parse_window_request(malformed), None, "{malformed:?}");
+        }
     }
 
     #[test]

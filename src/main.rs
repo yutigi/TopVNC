@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use topvnc::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
     BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, Encoding, Framebuffer,
-    InputStatus, InputWriter, ListenerId, ListenerSecurity, PerformanceMode, ServerListeners,
-    Session, StatsSnapshot, encoding_name,
+    InputStatus, InputWriter, ListenerId, ListenerSecurity, PerformanceMode, Security,
+    ServerListeners, Session, StatsSnapshot, encoding_name,
 };
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -16,6 +16,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
 
 // Each host backend uses part of the shared logic; tests cover all of it.
+#[allow(dead_code)]
+mod app_windows;
 #[allow(dead_code)]
 mod desktop_host;
 #[cfg(windows)]
@@ -46,9 +48,11 @@ use web_access::runtime::{HostServer, ServerRequest, WebRuntime};
 use window::{Draw, Layer, Presenter, Ui, UiEvent};
 mod session_render;
 mod view_zoom;
+mod window_picker;
 use session_render::{RenderOptions, RenderWorker};
 use topvnc::presentation::{FrameMailbox, MotionPresentation};
 use view_zoom::ViewZoom;
+use window_picker::{Click, Offer, WindowPicker};
 
 fn encoding(config: &Config) -> Encoding {
     match config.compression {
@@ -2026,6 +2030,8 @@ fn web_serve_request(
 
 /// How often the title bar's statistics refresh.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the open list of the host's app windows is refreshed.
+const WINDOW_LIST_REFRESH: Duration = Duration::from_secs(2);
 
 fn toggle_performance(mode: PerformanceMode) -> PerformanceMode {
     match mode {
@@ -2225,11 +2231,17 @@ fn run_session_inner(
                     writer.request_update(false, width, height)?;
                     loop {
                         let mut uploads = UpdateUploads::default();
-                        let controls_before = (
-                            writer.relative_pointer(),
-                            writer.serve_scale(),
-                            writer.serve_display(),
-                        );
+                        let controls = || {
+                            (
+                                writer.relative_pointer(),
+                                writer.serve_scale(),
+                                writer.serve_display(),
+                                writer.offers_windows(),
+                                writer.serve_window(),
+                                writer.host_windows(),
+                            )
+                        };
+                        let controls_before = controls();
                         session.read_update_pipelined(&mut scratch, |x, y, w, h, bytes| {
                             if bytes.is_empty() {
                                 framebuffer = Framebuffer::new(w, h)?;
@@ -2261,13 +2273,7 @@ fn run_session_inner(
                         if let Some(area) = uploads.finish() {
                             publish_frame(&frames, &framebuffer, area, &render_signal)?;
                         }
-                        if controls_before
-                            != (
-                                writer.relative_pointer(),
-                                writer.serve_scale(),
-                                writer.serve_display(),
-                            )
-                        {
+                        if controls_before != controls() {
                             waker.wake();
                         }
                     }
@@ -2316,6 +2322,9 @@ fn run_session_inner(
     let mut debug_status = title.clone();
     let mut known_serve_scale = None;
     let mut known_serve_display = None;
+    let mut windows = WindowPicker::default();
+    // When the host was last asked to list its windows.
+    let mut windows_listed = Instant::now();
     let mut capture_status = CaptureStatus::Live;
     let mut input_status = InputStatus::Accepted;
     // Local zoom: Ctrl+wheel or a trackpad pinch zooms, Ctrl+drag pans.
@@ -2340,6 +2349,22 @@ fn run_session_inner(
             (known_serve_scale, known_serve_display) = (serve_scale, serve_display);
             overlay_changed = true;
             redraw = true;
+        }
+        let offer = if writer.offers_windows() {
+            Offer::Offered
+        } else if info.security == Security::None {
+            Offer::NeedsPassword
+        } else {
+            Offer::NotOffered
+        };
+        if windows.update(offer, writer.serve_window(), writer.host_windows()) {
+            overlay_changed = true;
+            redraw = true;
+            title_changed = true;
+        }
+        if settings_open && windows.is_open() && windows_listed.elapsed() >= WINDOW_LIST_REFRESH {
+            windows_listed = Instant::now();
+            writer.request_window_list()?;
         }
         #[cfg(windows)]
         if let Some(capture) = &system_keys {
@@ -2441,6 +2466,7 @@ fn run_session_inner(
                             if code == KeyCode::F8 {
                                 if down && !event.repeat {
                                     settings_open = !settings_open;
+                                    windows.close();
                                     overlay_changed = true;
                                     redraw = true;
                                     dragging_ui_scale = false;
@@ -2561,6 +2587,27 @@ fn run_session_inner(
                                     };
                                     if ui::CLOSE_SETTINGS.contains(x, y) {
                                         settings_open = false;
+                                        windows.close();
+                                    } else if windows.is_open() {
+                                        match windows.click(x, y) {
+                                            None => {}
+                                            Some(Click::Back) => windows.close(),
+                                            Some(Click::Previous) => windows.turn(-1),
+                                            Some(Click::Next) => windows.turn(1),
+                                            // The host answers by announcing
+                                            // what it serves, or marks the
+                                            // window in the next list.
+                                            Some(Click::Choose(id)) => {
+                                                writer.request_serve_window(id)?;
+                                                windows.requested(id);
+                                            }
+                                        }
+                                    } else if window_picker::LIVE_WINDOW.contains(x, y)
+                                        && windows.offered()
+                                    {
+                                        windows.open();
+                                        windows_listed = Instant::now();
+                                        writer.request_window_list()?;
                                     } else if ui::LIVE_FIT.contains(x, y) {
                                         config.window_mode = WindowMode::Fit;
                                         zoom.reset();
@@ -2579,7 +2626,8 @@ fn run_session_inner(
                                             ui::live_display_choice(displays, x, y)
                                     {
                                         // The host answers by announcing what it serves.
-                                        if display != displays.served {
+                                        if display != displays.served || windows.served().is_some()
+                                        {
                                             writer.request_serve_display(display)?;
                                         }
                                     } else if ui::LIVE_SERVE_SLIDER.contains(x, y)
@@ -2710,6 +2758,12 @@ fn run_session_inner(
                         }
                         WindowEvent::MouseWheel { delta, .. } => {
                             if settings_open {
+                                if windows.is_open() {
+                                    let (up, _) = wheel.notches(delta, window.scale_factor());
+                                    windows.turn(-up.signum() as isize);
+                                    overlay_changed = true;
+                                    redraw = true;
+                                }
                                 continue;
                             }
                             if config.zoom_shortcuts && ctrl_held && !locked {
@@ -2802,9 +2856,15 @@ fn run_session_inner(
             } else {
                 compact_status.clone()
             };
-            // The picture stays; say why it is not changing.
+            // The picture stays; say why it is not changing. The host also
+            // reports an app window that is not live as paused capture.
+            if let Some(window) = windows.title_status() {
+                status += " · ";
+                status += window;
+            }
             match capture_status {
                 CaptureStatus::Live => {}
+                CaptureStatus::Unavailable if windows.title_status().is_some() => {}
                 CaptureStatus::NoDisplay => status += " · host has no display",
                 CaptureStatus::SecureDesktop => status += " · host screen locked",
                 CaptureStatus::Unavailable => status += " · host capture paused",
@@ -2831,6 +2891,7 @@ fn run_session_inner(
         options.occluded = occluded;
         options.serve_scale = dragging_serve_scale.or(serve_scale);
         options.serve_display = serve_display;
+        options.windows = windows.clone();
         options.zoom = zoom;
         renderer.update(options, overlay_changed || redraw)?;
         overlay_changed = false;

@@ -6,14 +6,17 @@
 //! so a server cannot make it allocate more than the largest rectangle the
 //! framebuffer allows.
 
+use crate::host_windows::{parse_window_list, parse_window_status};
 use crate::protocol::{
     CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING,
     EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_MESSAGE, INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD,
-    MAX_FRAMEBUFFER_PIXELS, MAX_SERVER_CUT_TEXT_BYTES, POINTER_MOTION_CHANGE_ENCODING,
-    RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING, ZLIB_ENCODING,
+    MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
+    POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
+    SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, ZLIB_ENCODING,
 };
 use crate::{
-    CaptureStatus, Encoding, InputStatus, ServedDisplays, invalid, tight, validate_framebuffer_size,
+    CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow, invalid, tight,
+    validate_framebuffer_size,
 };
 use std::io::{self, Read};
 use std::ops::Range;
@@ -54,6 +57,10 @@ pub enum ServerMessage<'a> {
     ServeScale(u8),
     /// The host offers display switching.
     ServeDisplay(ServedDisplays),
+    /// The host offers its app windows, and serves this one or a display.
+    ServeWindow(Option<ServedWindow>),
+    /// The host's app windows, which the client asked for.
+    WindowList(Vec<HostWindow>),
     /// Whether the host can capture its desktop.
     CaptureStatus(CaptureStatus),
     /// Whether the host's operating system accepts its injected input.
@@ -86,6 +93,11 @@ enum Parsed {
     DesktopSize(u16, u16),
     ServeScale(u8),
     ServeDisplay(ServedDisplays),
+    ServeWindow(Option<ServedWindow>),
+    WindowList {
+        count: u16,
+        entries: Range<usize>,
+    },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
     PointerMode(bool),
@@ -133,6 +145,34 @@ fn unit_limit(pixels: usize) -> usize {
     let rect = RECT_HEADER_BYTES + 4 + zlib_limit(pixels * 4);
     let tight = RECT_HEADER_BYTES + 3 + 256 * 3 + 3 + tight::MAX_COMPACT_LENGTH;
     rect.max(tight).max(8 + MAX_SERVER_CUT_TEXT_BYTES)
+}
+
+/// The window list rectangle with this header. Its length is checked before
+/// the list is buffered.
+fn window_list(data: &[u8], (x, y, width, height): (u16, u16, u16, u16)) -> io::Result<Step> {
+    if y != WINDOW_LIST_KIND || x != 0 || height != 0 || usize::from(width) > MAX_HOST_WINDOWS {
+        return Err(invalid("invalid window list"));
+    }
+    let start = RECT_HEADER_BYTES + 4;
+    if data.len() < start {
+        return Ok(Step::Need(start));
+    }
+    let length = be32(&data[RECT_HEADER_BYTES..start]) as usize;
+    if length > MAX_WINDOW_LIST_BYTES {
+        return Err(invalid("window list is too long"));
+    }
+    let end = start + length;
+    Ok(if data.len() < end {
+        Step::Need(end)
+    } else {
+        Step::Done(
+            end,
+            Parsed::WindowList {
+                count: width,
+                entries: start..end,
+            },
+        )
+    })
 }
 
 pub struct MessageReader {
@@ -286,6 +326,8 @@ impl MessageReader {
                     | Parsed::DesktopSize(..)
                     | Parsed::ServeScale(_)
                     | Parsed::ServeDisplay(_)
+                    | Parsed::ServeWindow(_)
+                    | Parsed::WindowList { .. }
                     | Parsed::CaptureStatus(_)
                     | Parsed::InputStatus(_)
                     | Parsed::PointerMode(_)
@@ -311,6 +353,10 @@ impl MessageReader {
                 }
                 Parsed::ServeScale(percent) => ServerMessage::ServeScale(percent),
                 Parsed::ServeDisplay(displays) => ServerMessage::ServeDisplay(displays),
+                Parsed::ServeWindow(served) => ServerMessage::ServeWindow(served),
+                Parsed::WindowList { count, entries } => ServerMessage::WindowList(
+                    parse_window_list(count, &self.buffer[slice(entries)])?,
+                ),
                 Parsed::CaptureStatus(status) => ServerMessage::CaptureStatus(status),
                 Parsed::InputStatus(status) => ServerMessage::InputStatus(status),
                 Parsed::PointerMode(relative) => ServerMessage::PointerMode { relative },
@@ -437,6 +483,11 @@ impl MessageReader {
                     .ok_or_else(|| invalid("invalid display capability"))?;
                 return pseudo(Parsed::ServeDisplay(displays));
             }
+            SERVE_WINDOW_ENCODING if y == 0 => {
+                let id = u32::from(width) << 16 | u32::from(height);
+                return pseudo(Parsed::ServeWindow(parse_window_status(x, id)?));
+            }
+            SERVE_WINDOW_ENCODING => return window_list(data, (x, y, width, height)),
             CAPTURE_STATUS_ENCODING => {
                 if y != 0 || width != 0 || height != 0 {
                     return Err(invalid("invalid capture status"));

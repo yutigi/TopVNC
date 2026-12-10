@@ -2,7 +2,8 @@ use super::*;
 use flate2::{Compress, Compression, FlushCompress};
 use protocol::{
     CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, FENCE_MESSAGE, FENCE_REQUEST,
-    INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD, MAX_SERVER_CUT_TEXT_BYTES,
+    INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
+    WINDOW_LIST_KIND,
 };
 
 fn rect_header(x: u16, y: u16, width: u16, height: u16, encoding: i32) -> Vec<u8> {
@@ -61,6 +62,19 @@ fn cut_text(text: &[u8]) -> Vec<u8> {
     message
 }
 
+fn window_list_rect() -> Vec<u8> {
+    let (count, body) = window_list_message(&[HostWindow {
+        id: 7,
+        app: "app".into(),
+        title: "A title".into(),
+        minimized: false,
+        capture_failed: false,
+    }]);
+    let mut rect = rect_header(0, WINDOW_LIST_KIND, count, 0, SERVE_WINDOW_ENCODING);
+    rect.extend_from_slice(&body);
+    rect
+}
+
 /// A stream with every message kind: two updates (one resizing the
 /// framebuffer), Raw, Zlib on a persistent stream, Tight fill and palette,
 /// pseudo-rectangles, and the non-update messages in between.
@@ -98,6 +112,8 @@ fn mixed_stream() -> Vec<u8> {
         tight_palette,
         zlib_rect(&mut compressor, 0, 0, 8, 8),
         rect_header(1, 2, 0, 0, SERVE_DISPLAY_ENCODING),
+        rect_header(1, 0, 0, 7, SERVE_WINDOW_ENCODING),
+        window_list_rect(),
         rect_header(1, 0, 0, 0, CAPTURE_STATUS_ENCODING),
         rect_header(1, 0, 0, 0, INPUT_STATUS_ENCODING),
         rect_header(0, 0, 0, 0, EXTENDED_MOUSE_BUTTONS_ENCODING),
@@ -162,6 +178,9 @@ fn messages_are_independent_of_chunk_boundaries() {
             "rect 0 12 3x1 7",
             "rect 0 0 8x8 6",
             "ServeDisplay(ServedDisplays { served: 1, count: 2 })",
+            "ServeWindow(Some(ServedWindow { id: 7, state: Live }))",
+            "WindowList([HostWindow { id: 7, app: \"app\", title: \"A title\", \
+             minimized: false, capture_failed: false }])",
             "CaptureStatus(NoDisplay)",
             "InputStatus(BlockedByElevatedApp)",
             "ExtendedMouseButtons",
@@ -254,6 +273,50 @@ fn malformed_headers_are_rejected_before_their_bodies_arrive() {
         (
             update(&[rect_header(3, 2, 0, 0, SERVE_DISPLAY_ENCODING)]),
             "invalid display capability",
+        ),
+        (
+            // A window without a number, and a display with one.
+            update(&[rect_header(1, 0, 0, 0, SERVE_WINDOW_ENCODING)]),
+            "invalid window status",
+        ),
+        (
+            update(&[rect_header(0, 0, 0, 1, SERVE_WINDOW_ENCODING)]),
+            "invalid window status",
+        ),
+        (
+            update(&[rect_header(
+                0,
+                WINDOW_LIST_KIND + 1,
+                0,
+                0,
+                SERVE_WINDOW_ENCODING,
+            )]),
+            "invalid window list",
+        ),
+        (
+            update(&[rect_header(
+                0,
+                WINDOW_LIST_KIND,
+                MAX_HOST_WINDOWS as u16 + 1,
+                0,
+                SERVE_WINDOW_ENCODING,
+            )]),
+            "invalid window list",
+        ),
+        (
+            // Rejected from its length, before its data arrives.
+            update(&[
+                rect_header(0, WINDOW_LIST_KIND, 1, 0, SERVE_WINDOW_ENCODING),
+                (MAX_WINDOW_LIST_BYTES as u32 + 1).to_be_bytes().to_vec(),
+            ]),
+            "window list is too long",
+        ),
+        (
+            update(&[
+                rect_header(0, WINDOW_LIST_KIND, 1, 0, SERVE_WINDOW_ENCODING),
+                vec![0, 0, 0, 1, 0],
+            ]),
+            "malformed window list",
         ),
         (
             update(&[rect_header(1, 0, 0, 1, CAPTURE_STATUS_ENCODING)]),
