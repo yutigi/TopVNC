@@ -63,6 +63,8 @@ const MAX_OWNERS: usize = 16;
 /// How long a window may take to come to the front or to be restored.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(250);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a window may take to deliver the picture viewers choose from.
+const PICTURE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Classic menus.
 const MENU_CLASS: &str = "#32768";
 /// Other pop-ups that Windows creates without an owner: the lists of
@@ -926,6 +928,65 @@ impl WindowScene {
         }
         shared.changed.notify_all();
         Ok(())
+    }
+}
+
+/// A window's picture: 0x00RRGGBB pixels and their width and height.
+pub type WindowImage = (Vec<u32>, (u16, u16));
+
+/// Takes single pictures of windows, for viewers choosing one. See
+/// `specs/027-window-preview-cards/spec.md`. Each picture is a capture of
+/// its own; the graphics device is kept between them.
+#[derive(Default)]
+pub struct WindowCamera {
+    device: Option<CaptureDevice>,
+}
+
+impl WindowCamera {
+    /// A picture of the window, 0x00RRGGBB pixels at the window's own size,
+    /// without the menus and dialogs over it. `None` while the window is
+    /// minimized, hidden, or closed, when Windows has nothing to capture.
+    pub fn picture(&mut self, key: WindowKey) -> Result<Option<WindowImage>, Box<dyn Error>> {
+        if key.state() != WindowState::Live {
+            return Ok(None);
+        }
+        keep_runtime_loaded();
+        let result = self.capture(key);
+        if result.is_err() {
+            // A lost device fails every capture: start with a new one.
+            self.device = None;
+        }
+        result.map(Some)
+    }
+
+    fn capture(&mut self, key: WindowKey) -> Result<WindowImage, Box<dyn Error>> {
+        let device = match &mut self.device {
+            Some(device) => device,
+            missing => missing.insert(CaptureDevice::new()?),
+        };
+        let mut layer = Layer::new(key.hwnd(), device)?;
+        let deadline = Instant::now() + PICTURE_TIMEOUT;
+        let mut changed = Vec::new();
+        while layer.picture.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Windows did not deliver a picture of this window".into());
+            }
+            device.signal.wait(left);
+            if layer.take_frames(device, &mut changed)?.is_some() {
+                // The window has another size than when capture started.
+                layer = Layer::new(key.hwnd(), device)?;
+            }
+        }
+        let mapped = layer.map(device)?;
+        let (width, height) = mapped.size;
+        let mut pixels = vec![0; usize::from(width) * usize::from(height)];
+        mapped.surface()?.copy_rect(
+            Rect::new(0, 0, i32::from(width), i32::from(height)),
+            &mut pixels,
+            usize::from(width),
+        );
+        Ok((pixels, (width, height)))
     }
 }
 

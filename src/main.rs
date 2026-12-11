@@ -52,7 +52,7 @@ mod window_picker;
 use session_render::{RenderOptions, RenderWorker};
 use topvnc::presentation::{FrameMailbox, MotionPresentation};
 use view_zoom::ViewZoom;
-use window_picker::{Click, Offer, WindowPicker};
+use window_picker::{Click, Offer, PreviewRequests, WindowPicker};
 
 fn encoding(config: &Config) -> Encoding {
     match config.compression {
@@ -2248,6 +2248,7 @@ fn run_session_inner(
                                 writer.offers_windows(),
                                 writer.serve_window(),
                                 writer.host_windows(),
+                                writer.window_previews_revision(),
                             )
                         };
                         let controls_before = controls();
@@ -2332,8 +2333,12 @@ fn run_session_inner(
     let mut known_serve_scale = None;
     let mut known_serve_display = None;
     let mut windows = WindowPicker::default();
+    windows.set_view(config.apps_view);
     // When the host was last asked to list its windows.
     let mut windows_listed = Instant::now();
+    // And for pictures of the windows shown as cards.
+    let mut preview_requests = PreviewRequests::default();
+    let mut previews_revision = None;
     let mut capture_status = CaptureStatus::Live;
     let mut input_status = InputStatus::Accepted;
     // Local zoom: Ctrl+wheel or a trackpad pinch zooms, Ctrl+drag pans.
@@ -2376,6 +2381,14 @@ fn run_session_inner(
             redraw = true;
             title_changed = true;
         }
+        let revision = writer.window_previews_revision();
+        if previews_revision != Some(revision) {
+            previews_revision = Some(revision);
+            if windows.set_previews(writer.offers_window_previews(), writer.window_previews()) {
+                overlay_changed = true;
+                redraw = true;
+            }
+        }
         if settings_open
             && windows.is_open()
             && windows.offered()
@@ -2383,6 +2396,16 @@ fn run_session_inner(
         {
             windows_listed = Instant::now();
             writer.request_window_list()?;
+        }
+        // Pictures of the cards shown, asked for again now and then. None
+        // are wanted while the panel is closed.
+        let wanted = if settings_open {
+            windows.wanted_previews()
+        } else {
+            Vec::new()
+        };
+        for id in preview_requests.due(&wanted, Instant::now()) {
+            writer.request_window_preview(id)?;
         }
         #[cfg(windows)]
         if let Some(capture) = &system_keys {
@@ -2545,6 +2568,10 @@ fn run_session_inner(
                                 ui::session_buttons(config.ui_scale, windows.offered());
                             let over_button = settings.contains(x, y)
                                 || apps.is_some_and(|apps| apps.contains(x, y));
+                            if settings_open && windows.hover(Some((x, y))) {
+                                overlay_changed = true;
+                                redraw = true;
+                            }
                             if locked || settings_open || ui_captured_mouse {
                                 continue;
                             }
@@ -2575,7 +2602,13 @@ fn run_session_inner(
                                 last_pointer = Some(at);
                             }
                         }
-                        WindowEvent::CursorLeft { .. } => cursor = None,
+                        WindowEvent::CursorLeft { .. } => {
+                            cursor = None;
+                            if windows.hover(None) {
+                                overlay_changed = true;
+                                redraw = true;
+                            }
+                        }
                         WindowEvent::MouseInput { state, button, .. } => {
                             let pressed = state == ElementState::Pressed;
                             let left = button == MouseButton::Left;
@@ -2620,6 +2653,15 @@ fn run_session_inner(
                                         match windows.click(x, y) {
                                             None => {}
                                             Some(Click::Scroll(by)) => windows.scroll(by),
+                                            Some(Click::View(view)) => {
+                                                windows.set_view(view);
+                                                config.apps_view = view;
+                                                if let Err(error) = settings::save_apps_view(view) {
+                                                    eprintln!(
+                                                        "Could not remember the APPS view: {error}"
+                                                    );
+                                                }
+                                            }
                                             Some(Click::Desktop) => {
                                                 if windows.served().is_some()
                                                     && let Some(displays) = serve_display
@@ -2799,7 +2841,7 @@ fn run_session_inner(
                             if settings_open {
                                 if windows.is_open() {
                                     let (up, _) = wheel.notches(delta, window.scale_factor());
-                                    windows.scroll(-up as isize);
+                                    windows.wheel(-up as isize);
                                     overlay_changed = true;
                                     redraw = true;
                                 }

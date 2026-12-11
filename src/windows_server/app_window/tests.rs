@@ -800,6 +800,124 @@ fn viewers_see_only_the_window_they_choose() {
     LEAVE_FOCUS.store(false, Ordering::Release);
 }
 
+/// Whether a picture's pixel is clearly `color`, one of the test colors,
+/// after JPEG compression.
+fn looks(pixel: u32, color: u32) -> bool {
+    let channels = |value: u32| value.to_be_bytes()[1..].to_vec();
+    channels(pixel)
+        .into_iter()
+        .zip(channels(color))
+        .all(|(seen, sent)| seen.abs_diff(sent) < 60)
+}
+
+/// A camera pictures a window that others cover, and nothing while it is
+/// minimized. Sends no input and does not change the focus.
+#[test]
+#[ignore = "opens windows on the live Windows desktop; run with --test-threads=1"]
+fn the_camera_pictures_one_window_without_the_others() {
+    enable_thread_dpi_awareness();
+    let windows = WindowThread::start();
+    let app = (WS_OVERLAPPEDWINDOW, 0);
+    // Each goes behind all others, so the cover is in front of the main one.
+    let cover = windows.window("TopVNC test: cover", GREEN, app, None, (90, 90, 560, 440));
+    let main = windows.window("TopVNC test: main", RED, app, None, (100, 100, 500, 400));
+    let mut camera = WindowCamera::default();
+    for round in 0..20 {
+        let start = Instant::now();
+        let (pixels, size) = camera.picture(main).unwrap().expect("no picture");
+        if round < 2 {
+            eprintln!("picture {round}: {:?}", start.elapsed());
+        }
+        let area = area_size(main.live_area().unwrap());
+        assert_eq!((i32::from(size.0), i32::from(size.1)), area);
+        let red = pixels.iter().filter(|pixel| **pixel == RED).count();
+        assert!(red > pixels.len() * 3 / 4, "{red} of {}", pixels.len());
+        assert!(!pixels.contains(&GREEN));
+        let start = Instant::now();
+        let ((width, height), jpeg) = crate::app_windows::preview_jpeg(&pixels, size).unwrap();
+        if round < 2 {
+            eprintln!(
+                "JPEG {width}x{height}, {} bytes: {:?}",
+                jpeg.len(),
+                start.elapsed()
+            );
+        }
+    }
+    windows.show(main, SW_SHOWMINNOACTIVE);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while main.state() != WindowState::Hidden {
+        assert!(Instant::now() < deadline, "not minimized");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(camera.picture(main).unwrap().is_none());
+    windows.close(main);
+    assert!(camera.picture(main).unwrap().is_none());
+    windows.close(cover);
+}
+
+/// A viewer gets pictures of the windows it asks for, from the host's
+/// picture thread. Sends no input and does not change the focus.
+#[test]
+#[ignore = "opens windows on the live Windows desktop; run with --test-threads=1"]
+fn viewers_get_pictures_of_the_windows_they_ask_for() {
+    enable_thread_dpi_awareness();
+    let windows = WindowThread::start();
+    let app = (WS_OVERLAPPEDWINDOW, 0);
+    // Each goes behind all others, so the cover is in front of the main one.
+    let cover = windows.window("TopVNC test: cover", GREEN, app, None, (90, 90, 560, 440));
+    let main = windows.window("TopVNC test: main", RED, app, None, (100, 100, 500, 400));
+    serve_for_test(Some(PASSWORD), |address, width, height| {
+        let mut viewer = Viewer::connect(address, topvnc::Encoding::Zlib, (width, height));
+        viewer.until("pictures are not offered", |viewer| {
+            viewer.writer.offers_window_previews()
+        });
+        let listed = viewer.find("TopVNC test: main");
+        let picture = |viewer: &mut Viewer| {
+            let start = Instant::now();
+            let before = viewer.writer.window_previews();
+            viewer.writer.request_window_preview(listed.id).unwrap();
+            viewer.until("no picture", |viewer| {
+                viewer.writer.window_previews().iter().any(|(id, preview)| {
+                    *id == listed.id
+                        && !before
+                            .iter()
+                            .any(|(_, old)| std::sync::Arc::ptr_eq(old, preview))
+                })
+            });
+            eprintln!("picture after {:?}", start.elapsed());
+            let previews = viewer.writer.window_previews();
+            let (_, preview) = previews.iter().find(|(id, _)| *id == listed.id).unwrap();
+            (**preview).clone()
+        };
+        let preview = picture(&mut viewer);
+        let area = area_size(main.live_area().unwrap());
+        assert!(preview.width <= topvnc::MAX_WINDOW_PREVIEW_WIDTH);
+        assert!(preview.height <= topvnc::MAX_WINDOW_PREVIEW_HEIGHT);
+        // The window's shape, give or take a pixel.
+        let shape = |width: i32, height: i32| width * 1000 / height;
+        let (seen, sent) = (
+            shape(preview.width.into(), preview.height.into()),
+            shape(area.0, area.1),
+        );
+        assert!(seen.abs_diff(sent) < 20, "{seen} {sent}");
+        let red = preview
+            .pixels
+            .iter()
+            .filter(|pixel| looks(**pixel, RED))
+            .count();
+        assert!(red > preview.pixels.len() * 3 / 4);
+        assert!(!preview.pixels.iter().any(|pixel| looks(*pixel, GREEN)));
+        // Nothing to picture while minimized.
+        windows.show(main, SW_SHOWMINNOACTIVE);
+        assert!(viewer.find("TopVNC test: main").minimized);
+        assert!(picture(&mut viewer).is_empty());
+        windows.close(main);
+        assert!(picture(&mut viewer).is_empty());
+        viewer.writer.shutdown().unwrap();
+    });
+    windows.close(cover);
+}
+
 /// TopVNC's own window is listed too, and its thread may be waiting for the
 /// host to stop.
 #[test]

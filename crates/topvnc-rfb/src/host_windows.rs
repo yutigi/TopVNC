@@ -1,10 +1,11 @@
 //! The host's app windows, as TopVNC hosts list them to viewers and
 //! announce the one they serve. See `specs/026-window-streaming/spec.md`.
 
-use crate::invalid;
 use crate::protocol::{
-    MAX_HOST_WINDOWS, MAX_WINDOW_APP_BYTES, MAX_WINDOW_LIST_BYTES, MAX_WINDOW_TITLE_BYTES,
+    MAX_HOST_WINDOWS, MAX_WINDOW_APP_BYTES, MAX_WINDOW_LIST_BYTES, MAX_WINDOW_PREVIEW_BYTES,
+    MAX_WINDOW_PREVIEW_HEIGHT, MAX_WINDOW_PREVIEW_WIDTH, MAX_WINDOW_TITLE_BYTES,
 };
+use crate::{invalid, tight};
 use std::io;
 
 const FLAG_MINIMIZED: u8 = 1 << 0;
@@ -21,6 +22,73 @@ pub struct HostWindow {
     pub minimized: bool,
     /// The host tried to serve this window and could not capture it.
     pub capture_failed: bool,
+}
+
+/// A small picture of a host window, for choosing one. See
+/// `specs/027-window-preview-cards/spec.md`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowPreview {
+    pub width: u16,
+    pub height: u16,
+    /// 0x00RRGGBB, row by row. Empty when the host has no picture of the
+    /// window: it is minimized, closed, or cannot be captured.
+    pub pixels: Vec<u32>,
+}
+
+impl WindowPreview {
+    pub fn is_empty(&self) -> bool {
+        self.pixels.is_empty()
+    }
+}
+
+/// The payload of a preview rectangle: the length of `jpeg`, a picture of
+/// the size in its header, and `jpeg`. Empty `jpeg` means no picture.
+pub fn window_preview_body(jpeg: &[u8]) -> io::Result<Vec<u8>> {
+    if jpeg.len() > MAX_WINDOW_PREVIEW_BYTES {
+        return Err(invalid("window preview is too large"));
+    }
+    let mut body = Vec::with_capacity(4 + jpeg.len());
+    body.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+    body.extend_from_slice(jpeg);
+    Ok(body)
+}
+
+/// Whether a preview of this size, with or without a picture, is valid.
+pub(crate) fn valid_preview_size(width: u16, height: u16, has_picture: bool) -> bool {
+    (width == 0) == (height == 0)
+        && (width != 0) == has_picture
+        && width <= MAX_WINDOW_PREVIEW_WIDTH
+        && height <= MAX_WINDOW_PREVIEW_HEIGHT
+}
+
+/// Read a preview whose header said `width` by `height`. The JPEG data
+/// must be of exactly that size.
+pub(crate) fn decode_window_preview(
+    width: u16,
+    height: u16,
+    jpeg: &[u8],
+) -> io::Result<WindowPreview> {
+    if !valid_preview_size(width, height, !jpeg.is_empty()) || jpeg.len() > MAX_WINDOW_PREVIEW_BYTES
+    {
+        return Err(invalid("invalid window preview"));
+    }
+    if jpeg.is_empty() {
+        return Ok(WindowPreview::default());
+    }
+    let mut bytes = Vec::new();
+    tight::decode_jpeg_rect(jpeg, usize::from(width), usize::from(height), &mut bytes)
+        .map_err(|_| invalid("invalid window preview"))?;
+    let pixels = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[blue, green, red, _]| u32::from_be_bytes([0, red, green, blue]))
+        .collect();
+    Ok(WindowPreview {
+        width,
+        height,
+        pixels,
+    })
 }
 
 /// The app window a host serves instead of a display.
@@ -308,6 +376,36 @@ mod tests {
             parse_window_list(1, &entry(1, 0xfc, b"app", b"title")).unwrap(),
             [window(1, "app", "title")]
         );
+    }
+
+    #[test]
+    fn window_previews_are_read_at_the_size_their_header_gives() {
+        let (width, height) = (MAX_WINDOW_PREVIEW_WIDTH, 90);
+        let pixels = [200u8, 40, 120].repeat(usize::from(width) * usize::from(height));
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 90)
+            .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let body = window_preview_body(&jpeg).unwrap();
+        assert_eq!(body[..4], (jpeg.len() as u32).to_be_bytes());
+        let preview = decode_window_preview(width, height, &body[4..]).unwrap();
+        assert_eq!((preview.width, preview.height), (width, height));
+        assert_eq!(
+            preview.pixels.len(),
+            usize::from(width) * usize::from(height)
+        );
+        // JPEG is lossy: the color is close, and in 0x00RRGGBB order.
+        let [_, red, green, blue] = preview.pixels[0].to_be_bytes();
+        for (channel, sent) in [(red, 200), (green, 40), (blue, 120)] {
+            assert!(channel.abs_diff(sent) <= 4, "{:06x}", preview.pixels[0]);
+        }
+        // No picture.
+        assert_eq!(window_preview_body(&[]).unwrap(), [0; 4]);
+        assert!(decode_window_preview(0, 0, &[]).unwrap().is_empty());
+        for (width, height) in [(width / 2, height), (width, height * 2), (0, 0), (1, 0)] {
+            assert!(decode_window_preview(width, height, &jpeg).is_err());
+        }
+        assert!(window_preview_body(&vec![0; MAX_WINDOW_PREVIEW_BYTES + 1]).is_err());
     }
 
     #[test]

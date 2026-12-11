@@ -68,6 +68,8 @@ pub struct Config {
     pub ui_scale: f32,
     /// Show detailed session statistics in the title bar.
     pub debug: bool,
+    /// How the APPS tab shows the host's windows.
+    pub apps_view: crate::window_picker::View,
     /// Lock the pointer and send relative motion when the host asks, as it
     /// does while a game hides the cursor.
     pub relative_mouse: bool,
@@ -97,6 +99,7 @@ impl Default for Config {
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             ui_scale: 1.0,
             debug: false,
+            apps_view: Default::default(),
             relative_mouse: true,
             progressive: false,
             serve: ServeForm::default(),
@@ -622,6 +625,46 @@ impl<'a> Canvas<'a> {
             },
             color,
         );
+    }
+
+    /// Draw `pixels`, an image of `size` in 0x00RRGGBB, scaled to fill
+    /// `area`. Each pixel drawn averages the image pixels it covers, so a
+    /// smaller copy keeps details that skipping pixels would lose.
+    pub fn image(&mut self, area: Box2, size: (usize, usize), pixels: &[u32]) {
+        let (width, height) = size;
+        if width == 0 || height == 0 || pixels.len() != width * height {
+            return;
+        }
+        // The image pixels `[start, end)` each drawn pixel covers.
+        let spans = |image: usize, drawn: usize| -> Vec<(usize, usize)> {
+            (0..drawn)
+                .map(|index| {
+                    let start = index * image / drawn;
+                    (start, ((index + 1) * image / drawn).clamp(start + 1, image))
+                })
+                .collect()
+        };
+        let visible_w = area.w.min(self.width.saturating_sub(area.x));
+        let visible_h = area.h.min(self.height.saturating_sub(area.y));
+        let columns = spans(width, area.w);
+        let rows = spans(height, area.h);
+        for (row, &(top, bottom)) in rows.iter().enumerate().take(visible_h) {
+            let target = (area.y + row) * self.width + area.x;
+            for (column, &(left, right)) in columns.iter().enumerate().take(visible_w) {
+                let (mut red, mut green, mut blue) = (0, 0, 0);
+                for line in pixels[top * width..bottom * width].chunks_exact(width) {
+                    for pixel in &line[left..right] {
+                        red += pixel >> 16 & 0xff;
+                        green += pixel >> 8 & 0xff;
+                        blue += pixel & 0xff;
+                    }
+                }
+                let count = ((bottom - top) * (right - left)) as u32;
+                let average = |sum: u32| (sum + count / 2) / count;
+                self.pixels[target + column] =
+                    average(red) << 16 | average(green) << 8 | average(blue);
+            }
+        }
     }
 
     pub fn text(&mut self, x: usize, y: usize, message: &str, color: u32, scale: usize) {

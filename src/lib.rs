@@ -18,7 +18,8 @@ pub use topvnc_rfb::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
     BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, DamageRect, Encoding,
     Framebuffer, HostWindow, InputStatus, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS,
-    MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS, Security, ServedDisplays, ServedWindow, ServerInfo,
+    MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS, MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT,
+    MAX_WINDOW_PREVIEW_WIDTH, Security, ServedDisplays, ServedWindow, ServerInfo, WindowPreview,
     WindowState, encoding_name, negotiate, negotiate_with_encoding,
 };
 use topvnc_rfb::{
@@ -1028,6 +1029,34 @@ impl VncServer {
         self.wake_sessions();
     }
 
+    /// Offer pictures of the host's app windows to the viewers its windows
+    /// are offered to. The host answers each request with
+    /// [`VncServer::set_window_preview`].
+    pub fn offer_window_previews(&self) {
+        self.windows.offer_pictures();
+        self.wake_sessions();
+    }
+
+    /// The windows viewers asked for pictures of since the last call,
+    /// oldest first, at most [`MAX_HOST_WINDOWS`].
+    pub fn take_window_preview_requests(&self) -> Vec<u32> {
+        self.windows.take_picture_requests()
+    }
+
+    /// Send a picture of window `id` to the viewers waiting for one: a JPEG
+    /// of the given size, at most [`MAX_WINDOW_PREVIEW_WIDTH`] by
+    /// [`MAX_WINDOW_PREVIEW_HEIGHT`] and [`MAX_WINDOW_PREVIEW_BYTES`] long,
+    /// or `None` when the host has no picture of the window.
+    pub fn set_window_preview(
+        &self,
+        id: u32,
+        picture: Option<((u16, u16), &[u8])>,
+    ) -> io::Result<()> {
+        self.windows.set_picture(id, picture)?;
+        self.wake_sessions();
+        Ok(())
+    }
+
     /// Replace the current desktop image. When the dimensions change, clients
     /// that advertised the DesktopSize pseudo-encoding receive the new size;
     /// other clients are disconnected because they cannot follow the change.
@@ -1723,6 +1752,7 @@ struct ClientEncodings {
     serve_scale: bool,
     serve_display: bool,
     serve_window: bool,
+    window_preview: bool,
     capture_status: bool,
     input_status: bool,
     fence: bool,
@@ -1750,6 +1780,7 @@ impl ClientEncodings {
                 SERVE_SCALE_ENCODING => result.serve_scale = true,
                 SERVE_DISPLAY_ENCODING => result.serve_display = true,
                 SERVE_WINDOW_ENCODING => result.serve_window = true,
+                WINDOW_PREVIEW_ENCODING => result.window_preview = true,
                 CAPTURE_STATUS_ENCODING => result.capture_status = true,
                 INPUT_STATUS_ENCODING => result.input_status = true,
                 FENCE_ENCODING => result.fence = true,
@@ -1990,8 +2021,11 @@ fn write_client_updates(
     let mut announced_scale = 0;
     let mut announced_displays = 0;
     let mut announced_window = None;
+    let mut announced_pictures = false;
     // Set while the client waits for a window list newer than this revision.
     let mut awaited_list: Option<u64> = None;
+    // Windows the client waits for pictures of, each newer than a revision.
+    let mut awaited_pictures: Vec<(u32, u64)> = Vec::new();
     // Viewers assume a live picture until told otherwise.
     let mut announced_status = CaptureStatus::Live.code();
     // And that the host accepts their input.
@@ -2071,6 +2105,39 @@ fn write_client_updates(
                 });
                 awaited_list = None;
             }
+            if encodings.window_preview
+                && announced_window.is_some()
+                && !announced_pictures
+                && session.windows.pictures_offered()
+            {
+                pseudo.push(PseudoRect {
+                    encoding: WINDOW_PREVIEW_ENCODING,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    body: None,
+                });
+                announced_pictures = true;
+            }
+            awaited_pictures.retain(|&(id, revision)| {
+                let Some(picture) = session.windows.picture_after(id, revision) else {
+                    return true;
+                };
+                pseudo.retain(|rect| {
+                    (rect.encoding, rect.x, rect.y)
+                        != (WINDOW_PREVIEW_ENCODING, (id >> 16) as u16, id as u16)
+                });
+                pseudo.push(PseudoRect {
+                    encoding: WINDOW_PREVIEW_ENCODING,
+                    x: (picture.id >> 16) as u16,
+                    y: picture.id as u16,
+                    width: picture.width,
+                    height: picture.height,
+                    body: Some(picture.body),
+                });
+                false
+            });
         }
         let status = session.capture_status.load(Ordering::Acquire);
         if encodings.capture_status && status != announced_status {
@@ -2246,6 +2313,7 @@ fn write_client_updates(
                 announced_scale = 0;
                 announced_displays = 0;
                 announced_window = None;
+                announced_pictures = false;
                 if !advertised.pointer_motion_change {
                     announced_relative.store(false, Ordering::Release);
                 }
@@ -2320,6 +2388,20 @@ fn write_client_updates(
                         match request {
                             WindowRequest::List => {
                                 awaited_list = Some(session.windows.request_list());
+                            }
+                            // Pictures are offered on their own: older
+                            // hosts do not know this request.
+                            WindowRequest::Preview(id) => {
+                                if !encodings.window_preview || !session.windows.pictures_offered()
+                                {
+                                    return Err(invalid("invalid window picture request"));
+                                }
+                                // The newest request for a window counts.
+                                awaited_pictures.retain(|(waiting, _)| *waiting != id);
+                                if awaited_pictures.len() >= MAX_HOST_WINDOWS {
+                                    awaited_pictures.remove(0);
+                                }
+                                awaited_pictures.push((id, session.windows.request_picture(id)));
                             }
                             // The window may have closed since it was listed.
                             WindowRequest::Serve(id) => {
@@ -2424,7 +2506,7 @@ struct PseudoRect {
     y: u16,
     width: u16,
     height: u16,
-    /// What follows the header; only the window list has a payload.
+    /// What follows the header; only window lists and pictures have one.
     body: Option<Arc<[u8]>>,
 }
 
@@ -3226,6 +3308,11 @@ enum ServerControl<'a> {
     ServeDisplay(ServedDisplays),
     ServeWindow(Option<ServedWindow>),
     WindowList(Vec<HostWindow>),
+    WindowPreviewOffer,
+    WindowPreview {
+        id: u32,
+        preview: WindowPreview,
+    },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
     /// The server supports continuous updates, or stopped sending them.
@@ -3297,6 +3384,10 @@ fn read_update_inner(
             }
             ServerMessage::ServeWindow(served) => control(ServerControl::ServeWindow(served))?,
             ServerMessage::WindowList(windows) => control(ServerControl::WindowList(windows))?,
+            ServerMessage::WindowPreviewOffer => control(ServerControl::WindowPreviewOffer)?,
+            ServerMessage::WindowPreview { id, preview } => {
+                control(ServerControl::WindowPreview { id, preview })?
+            }
             ServerMessage::CaptureStatus(status) => control(ServerControl::CaptureStatus(status))?,
             ServerMessage::InputStatus(status) => control(ServerControl::InputStatus(status))?,
             ServerMessage::PointerMode { relative } => {
@@ -3480,6 +3571,34 @@ impl InputWriter {
     pub fn request_serve_window(&self, id: u32) -> io::Result<()> {
         self.state()?
             .write(|input, out| input.request_window(WindowRequest::Serve(id), out))
+    }
+
+    /// Whether the host sends pictures of its app windows to this viewer.
+    pub fn offers_window_previews(&self) -> bool {
+        self.state()
+            .is_ok_and(|state| state.input.offers_window_previews())
+    }
+
+    /// The pictures of the host's windows received so far, by window
+    /// number, oldest first.
+    pub fn window_previews(&self) -> Vec<(u32, Arc<WindowPreview>)> {
+        self.state()
+            .map(|state| state.input.window_previews())
+            .unwrap_or_default()
+    }
+
+    /// Changes whenever a picture arrives or pictures are offered.
+    pub fn window_previews_revision(&self) -> u64 {
+        self.state()
+            .map(|state| state.input.window_previews_revision())
+            .unwrap_or_default()
+    }
+
+    /// Ask the host for a picture of the app window with this number. It
+    /// may be empty, when the host has none.
+    pub fn request_window_preview(&self, id: u32) -> io::Result<()> {
+        self.state()?
+            .write(|input, out| input.request_window(WindowRequest::Preview(id), out))
     }
 
     pub fn key(&self, keysym: u32, down: bool) -> io::Result<()> {
@@ -3786,6 +3905,14 @@ impl Session {
                 }
                 ServerControl::WindowList(windows) => {
                     writer.state()?.input.set_host_windows(windows);
+                    Ok(())
+                }
+                ServerControl::WindowPreviewOffer => {
+                    writer.state()?.input.set_window_previews_offered();
+                    Ok(())
+                }
+                ServerControl::WindowPreview { id, preview } => {
+                    writer.state()?.input.set_window_preview(id, preview);
                     Ok(())
                 }
                 ServerControl::CaptureStatus(status) => {
@@ -5157,6 +5284,122 @@ mod tests {
             writer.shutdown().unwrap();
             server.stop();
         }
+    }
+
+    #[test]
+    fn viewers_get_the_window_pictures_they_ask_for() {
+        let (server, address) = start_password_server();
+        let mut session =
+            Session::connect_with_encoding(&address.to_string(), false, Encoding::Raw, || {
+                Ok(WINDOWS_PASSWORD.into())
+            })
+            .unwrap();
+        session.set_continuous_updates(true);
+        let writer = session.writer();
+        writer.request_update(false, 4, 2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut read_until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                session
+                    .read_update_pipelined(&mut Vec::new(), |_, _, _, _, _| Ok(()))
+                    .unwrap();
+            }
+        };
+        let host_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Pictures follow the offer of the windows themselves.
+        server.offer_window_previews();
+        server.set_serve_window(None);
+        read_until("no offer", &|| writer.offers_window_previews());
+        assert!(writer.request_window_preview(0).is_err());
+
+        // A picture from before the request is not sent.
+        let jpeg = {
+            let mut jpeg = Vec::new();
+            jpeg_encoder::Encoder::new(&mut jpeg, 90)
+                .encode(&[10, 200, 30].repeat(6), 3, 2, jpeg_encoder::ColorType::Rgb)
+                .unwrap();
+            jpeg
+        };
+        server.set_window_preview(4, Some(((3, 2), &jpeg))).unwrap();
+        writer.request_window_preview(4).unwrap();
+        writer.request_window_preview(5).unwrap();
+        let mut requests = Vec::new();
+        host_until("no picture requests", &mut || {
+            requests.extend(server.take_window_preview_requests());
+            requests.len() == 2
+        });
+        assert_eq!(requests, [4, 5]);
+        server.set_window_preview(5, None).unwrap();
+        read_until("no empty picture", &|| !writer.window_previews().is_empty());
+        let previews = writer.window_previews();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].0, 5);
+        assert!(previews[0].1.is_empty());
+        server.set_window_preview(4, Some(((3, 2), &jpeg))).unwrap();
+        read_until("no picture", &|| writer.window_previews().len() == 2);
+        let (id, preview) = writer.window_previews().pop().unwrap();
+        assert_eq!((id, preview.width, preview.height), (4, 3, 2));
+        assert_eq!(preview.pixels.len(), 6);
+        // Each request is answered once.
+        assert!(server.take_window_preview_requests().is_empty());
+        writer.shutdown().unwrap();
+        server.stop();
+    }
+
+    #[test]
+    fn window_picture_requests_need_their_own_offer_and_encoding() {
+        let windows = [0, DESKTOP_SIZE_ENCODING, SERVE_WINDOW_ENCODING];
+        let pictures = [
+            0,
+            DESKTOP_SIZE_ENCODING,
+            SERVE_WINDOW_ENCODING,
+            WINDOW_PREVIEW_ENCODING,
+        ];
+        let request = [2, 0, 0, 0, 1].as_slice();
+        for (offered, encodings, request) in [
+            (false, pictures.as_slice(), request),
+            (true, &windows, request),
+            (true, &pictures, &[2, 0, 0, 0, 0]),
+            (true, &pictures, &[2, 0, 0, 1]),
+        ] {
+            let (server, address) = start_password_server();
+            server.set_serve_window(None);
+            if offered {
+                server.offer_window_previews();
+            }
+            let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), encodings);
+            let payload = [SERVE_WINDOW_FENCE, request].concat();
+            client
+                .write_all(&fence_message(FENCE_REQUEST, &payload))
+                .unwrap();
+            assert!(
+                !matches!(client.read(&mut [0]), Ok(1)),
+                "{offered} {encodings:?} {request:?}"
+            );
+            assert!(server.take_window_preview_requests().is_empty());
+            server.stop();
+        }
+        let (server, address) = start_password_server();
+        server.set_serve_window(None);
+        server.offer_window_previews();
+        let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), &pictures);
+        let payload = [SERVE_WINDOW_FENCE, request].concat();
+        client
+            .write_all(&fence_message(FENCE_REQUEST, &payload))
+            .unwrap();
+        assert!(matches!(client.read(&mut [0]), Ok(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.take_window_preview_requests() != [1] {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.stop();
     }
 
     #[test]
@@ -6773,6 +7016,7 @@ mod tests {
                 SERVE_SCALE_ENCODING,
                 SERVE_DISPLAY_ENCODING,
                 SERVE_WINDOW_ENCODING,
+                WINDOW_PREVIEW_ENCODING,
                 CAPTURE_STATUS_ENCODING,
                 INPUT_STATUS_ENCODING,
                 POINTER_MOTION_CHANGE_ENCODING,

@@ -347,8 +347,11 @@ impl ClientSession {
                     running.input.set_serve_window(served);
                     events |= EVENT_CAPABILITIES;
                 }
-                // Only sent on request, and the page has no list to show.
-                ServerMessage::WindowList(_) => {}
+                // Only sent on request, and the page has no list or
+                // pictures to show.
+                ServerMessage::WindowList(_)
+                | ServerMessage::WindowPreviewOffer
+                | ServerMessage::WindowPreview { .. } => {}
                 ServerMessage::CaptureStatus(status) => {
                     if running.input.capture_status() != status {
                         running.input.set_capture_status(status);

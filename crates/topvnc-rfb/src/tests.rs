@@ -6,6 +6,31 @@ use protocol::{
     WINDOW_LIST_KIND,
 };
 
+/// A JPEG picture of `width` by `height` pixels in one color.
+fn jpeg(width: u16, height: u16, [red, green, blue]: [u8; 3]) -> Vec<u8> {
+    let pixels = [red, green, blue].repeat(usize::from(width) * usize::from(height));
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&pixels, width, height, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    jpeg
+}
+
+/// A preview rectangle for window `id`, with a picture of the size in its
+/// header, if `jpeg` is not empty.
+fn preview_rect(id: u32, width: u16, height: u16, jpeg: &[u8]) -> Vec<u8> {
+    let mut rect = rect_header(
+        (id >> 16) as u16,
+        id as u16,
+        width,
+        height,
+        WINDOW_PREVIEW_ENCODING,
+    );
+    rect.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+    rect.extend_from_slice(jpeg);
+    rect
+}
+
 fn rect_header(x: u16, y: u16, width: u16, height: u16, encoding: i32) -> Vec<u8> {
     let mut header = Vec::new();
     for value in [x, y, width, height] {
@@ -114,6 +139,9 @@ fn mixed_stream() -> Vec<u8> {
         rect_header(1, 2, 0, 0, SERVE_DISPLAY_ENCODING),
         rect_header(1, 0, 0, 7, SERVE_WINDOW_ENCODING),
         window_list_rect(),
+        rect_header(0, 0, 0, 0, WINDOW_PREVIEW_ENCODING),
+        preview_rect(7, 0, 0, &[]),
+        preview_rect(0x0001_0002, 2, 1, &jpeg(2, 1, [0, 0, 0])),
         rect_header(1, 0, 0, 0, CAPTURE_STATUS_ENCODING),
         rect_header(1, 0, 0, 0, INPUT_STATUS_ENCODING),
         rect_header(0, 0, 0, 0, EXTENDED_MOUSE_BUTTONS_ENCODING),
@@ -181,6 +209,10 @@ fn messages_are_independent_of_chunk_boundaries() {
             "ServeWindow(Some(ServedWindow { id: 7, state: Live }))",
             "WindowList([HostWindow { id: 7, app: \"app\", title: \"A title\", \
              minimized: false, capture_failed: false }])",
+            "WindowPreviewOffer",
+            "WindowPreview { id: 7, preview: WindowPreview { width: 0, height: 0, pixels: [] } }",
+            "WindowPreview { id: 65538, preview: WindowPreview { width: 2, height: 1, \
+             pixels: [0, 0] } }",
             "CaptureStatus(NoDisplay)",
             "InputStatus(BlockedByElevatedApp)",
             "ExtendedMouseButtons",
@@ -317,6 +349,49 @@ fn malformed_headers_are_rejected_before_their_bodies_arrive() {
                 vec![0, 0, 0, 1, 0],
             ]),
             "malformed window list",
+        ),
+        (
+            update(&[rect_header(0, 0, 1, 1, WINDOW_PREVIEW_ENCODING)]),
+            "invalid window preview offer",
+        ),
+        (
+            // Rejected from its header and length, before its data arrives.
+            update(&[preview_rect(1, MAX_WINDOW_PREVIEW_WIDTH + 1, 1, &[0; 4])[..16].to_vec()]),
+            "invalid window preview",
+        ),
+        (
+            update(&[preview_rect(1, 1, MAX_WINDOW_PREVIEW_HEIGHT + 1, &[0; 4])[..16].to_vec()]),
+            "invalid window preview",
+        ),
+        (
+            update(&[[
+                rect_header(0, 1, 2, 2, WINDOW_PREVIEW_ENCODING),
+                (MAX_WINDOW_PREVIEW_BYTES as u32 + 1).to_be_bytes().to_vec(),
+            ]
+            .concat()]),
+            "invalid window preview",
+        ),
+        (
+            // A size without a picture, and a picture without a size.
+            update(&[preview_rect(1, 2, 2, &[])]),
+            "invalid window preview",
+        ),
+        (
+            update(&[preview_rect(1, 0, 0, &[1, 2, 3])]),
+            "invalid window preview",
+        ),
+        (
+            update(&[preview_rect(1, 2, 0, &[1, 2, 3])]),
+            "invalid window preview",
+        ),
+        (
+            update(&[preview_rect(1, 2, 2, &[1, 2, 3])]),
+            "invalid window preview",
+        ),
+        (
+            // A picture of another size than the header says.
+            update(&[preview_rect(1, 2, 2, &jpeg(4, 2, [9, 9, 9]))]),
+            "invalid window preview",
         ),
         (
             update(&[rect_header(1, 0, 0, 1, CAPTURE_STATUS_ENCODING)]),

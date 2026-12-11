@@ -30,6 +30,16 @@ pub const MAX_WINDOW_TITLE_BYTES: usize = 200;
 /// number, flags, and two texts with their lengths.
 pub const MAX_WINDOW_LIST_BYTES: usize =
     MAX_HOST_WINDOWS * (4 + 1 + 1 + MAX_WINDOW_APP_BYTES + 1 + MAX_WINDOW_TITLE_BYTES);
+/// TopVNC private pseudo-encoding (TVNP): small pictures of the host's app
+/// windows, for viewers choosing one. `x` and `y` are the high and low 16
+/// bits of a window number, or both 0 for the host's offer, which has no
+/// payload. See `specs/027-window-preview-cards/spec.md`.
+pub const WINDOW_PREVIEW_ENCODING: i32 = 0x5456_4e50;
+/// The largest preview; it keeps the shape of its window.
+pub const MAX_WINDOW_PREVIEW_WIDTH: u16 = 320;
+pub const MAX_WINDOW_PREVIEW_HEIGHT: u16 = 240;
+/// The most JPEG bytes in one preview.
+pub const MAX_WINDOW_PREVIEW_BYTES: usize = 64 * 1024;
 /// The most host displays the display capability describes.
 pub const MAX_SERVED_DISPLAYS: u8 = 16;
 pub const MAX_FRAMEBUFFER_DIMENSION: u16 = 8192;

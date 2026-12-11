@@ -33,7 +33,7 @@ TopVNC can also serve a Windows or macOS display over RFB 3.8. The reusable serv
 - **Adjustable display** with fit-to-window or native pixels, smooth or sharp scaling, full screen, and 60 FPS, 120 FPS, or no presentation limit.
 - **In-session settings** accessible through **F8**, including live served-size and host-display requests to updated TopVNC hosts, disconnect, and a resizable on-screen settings button.
 - **Multiple host displays** on Windows hosts: serve the primary display, a chosen one, or all of them side by side, switch between them from the viewer, and follow monitors that are unplugged, plugged in, or made primary.
-- **One app window instead of the desktop** (experimental) on Windows hosts: choose an open window in the viewer and receive only that window, without the ones covering it. Remote control of a chosen window and the effect on bandwidth and latency have not been validated yet; see [`specs/026-window-streaming/spec.md`](specs/026-window-streaming/spec.md).
+- **One app window instead of the desktop** (experimental) on Windows hosts: choose an open window in the viewer, from a list or from cards with a picture of each window, and receive only that window, without the ones covering it. Remote control of a chosen window and the effect on bandwidth and latency have not been validated yet; see [`specs/026-window-streaming/spec.md`](specs/026-window-streaming/spec.md) and [`specs/027-window-preview-cards/spec.md`](specs/027-window-preview-cards/spec.md).
 - **Saved connection details** with platform-specific password storage.
 - **Experimental Windows and macOS server modes**, started from the app's Server tab or with `--serve`, with display capture, resolution-change handling, remote keyboard/mouse input, clipboard sync, and password authentication; live validation is pending.
 - **Windows helper tabs** for the work-server launcher, read-only network diagnostics, and scoped firewall preview, set, and reset actions, with paged reports and copyable commands.
@@ -145,6 +145,7 @@ Viewers of a Windows host can choose one open window with the on-screen **APPS**
 - The choice is shared by every viewer, like the display, and the last request wins. The server always starts with its configured display.
 - Moving or resizing the window is followed. If it is minimized or closed, viewers keep its last image and are told why. The server never goes back to the desktop by itself: choose a display, or another window.
 - Keys and clicks go only to the chosen window, which comes to the front when needed. If Windows does not allow that, they are dropped and viewers are told that input is blocked.
+- **CARDS** shows a small picture of each window, which the host takes on request: only of the windows shown, and again every 3 seconds while they stay shown. **LIST** shows names and titles only. The viewer remembers which one you used. Older TopVNC hosts send no pictures, so their cards show the app's first letter.
 - Browser viewers see the window that a native viewer chose and can switch back to a display, but cannot choose a window. macOS hosts do not offer windows.
 
 This is not a security boundary: anyone with the password can switch to the whole desktop.
@@ -316,7 +317,7 @@ remain pending.
 | Keyboard and mouse | Send input to the remote desktop, including the back and forward side buttons. |
 | Mouse lock | While the host hides its cursor (in a game), the pointer locks and every motion turns the camera. The title bar shows *locked (F8)*. |
 | **F8** or **F8 SETTINGS** | Open the in-session settings panel. This also releases a locked pointer, and the on-screen buttons hide while the pointer is locked. |
-| **APPS** or F8 → Apps | Choose one open window on a Windows host and see only that window. The panel closes once the window is shown. **Full desktop**, at the top of the list, goes back to the display. The list marks what is shown now, minimized windows, which are restored when chosen, and windows the host could not capture. Use the mouse wheel or **PREV** and **NEXT** to scroll. The on-screen button is there only if the host offers its windows. Otherwise the tab says why: *Needs a host password* when connected without one, and *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
+| **APPS** or F8 → Apps | Choose one open window on a Windows host and see only that window. The panel closes once the window is shown. **CARDS** shows a picture of each window, and **LIST** their names and titles; the viewer remembers the choice. **Full desktop**, at the top, goes back to the display. Both views mark what is shown now, minimized windows, which are restored when chosen, and windows the host could not capture. Use the mouse wheel or **PREV** and **NEXT** to scroll. The on-screen button is there only if the host offers its windows. Otherwise the tab says why: *Needs a host password* when connected without one, and *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
 | Window edges | Drag to resize the viewer. |
 | F8 → Display | Choose which host display to see, numbered as on the host, or **ALL** displays side by side. The highlighted button is what the host serves; the choice is shared by every viewer. Shows *Not offered by this host* for Mac hosts, older TopVNC hosts, and other servers. |
 | F8 → Served size | Drag from **25% to 100%** in 1% steps; release to request the size from an updated TopVNC host. |
@@ -338,9 +339,11 @@ remain pending.
 
 *Capture of the actual software-rendered F8 panel, generated with `examples/capture_session_ui.rs`; this is a renderer capture, not a live desktop screenshot.*
 
-![The APPS tab with Full desktop and example apps: one shown now, one minimized, and one that cannot be captured](docs/images/topvnc-window-list.png)
+![The APPS tab as cards: Full desktop, then example apps with pictures, one shown now, one minimized, and one that cannot be captured](docs/images/topvnc-window-cards.png)
 
-*The list behind **APPS**, drawn by the same example with made-up windows.*
+![The same windows in the APPS tab as a list](docs/images/topvnc-window-list.png)
+
+*The cards and the list behind **APPS**, drawn by the same example with made-up windows and pictures.*
 
 **Served size** was previously available only before starting the host. Both the viewer and host must run this updated build to change it through F8. The control reduces the pixels encoded and sent in the stream; **Fit image**, **1:1 pixels**, and **Smooth/Sharp** adjust local presentation. It does not change the host's display resolution. The percentage is shared by all viewers, and the last request wins. The slider previews the percentage while dragging and sends one request on release, avoiding capture restarts for every mouse movement. After release it follows the percentage published by the host. Older TopVNC hosts and third-party servers show a disabled served-size slider with **Requires an updated TopVNC host** and receive no scale commands. If the slider is disabled, update and restart the remote TopVNC host, then reconnect. If the entire **Served size** row is missing, restart the viewer using this branch's rebuilt executable. Older viewers without DesktopSize support may disconnect when another viewer changes the shared size.
 
@@ -553,9 +556,9 @@ with Ctrl+C. See [the preview guide](design/README.md) for controls and port opt
 | [`src/desktop_host.rs`](src/desktop_host.rs) | Platform-neutral server host logic: input ownership, Windows and macOS key mapping, capture and pointer geometry, frame hand-off, and cursor compositing. |
 | [`src/windows_server.rs`](src/windows_server.rs) | Windows Desktop Duplication capture and remote keyboard/mouse injection for the Server tab and `--serve`. |
 | [`src/windows_server/app_window.rs`](src/windows_server/app_window.rs) | Lists, captures, and checks input for one app window on Windows hosts. |
-| [`src/app_windows.rs`](src/app_windows.rs) | Platform-neutral rules for a served app window: window numbers, drags, held buttons, and resize pacing. |
-| [`src/window_offer.rs`](src/window_offer.rs) | What the server tells viewers about the host's app windows. |
-| [`src/window_picker.rs`](src/window_picker.rs) | The viewer's APPS tab, which lists the host's windows, and its notices. |
+| [`src/app_windows.rs`](src/app_windows.rs) | Platform-neutral rules for a served app window: window numbers, drags, held buttons, resize pacing, and the pictures viewers choose from. |
+| [`src/window_offer.rs`](src/window_offer.rs) | What the server tells viewers about the host's app windows, and the pictures they asked for. |
+| [`src/window_picker.rs`](src/window_picker.rs) | The viewer's APPS tab, which shows the host's windows as a list or as cards with pictures, and its notices. |
 | [`src/windows_service.rs`](src/windows_service.rs) | The optional TopVNC Host service and its SYSTEM agent, which serve the Windows lock and sign-in screens. |
 | [`src/host_service.rs`](src/host_service.rs) | The Service tab's status polling, install options taken from the Server tab, and port-conflict checks. |
 | [`src/service_pipe.rs`](src/service_pipe.rs) | Administrator approval for the service installer and the private pipe that passes it the password. |

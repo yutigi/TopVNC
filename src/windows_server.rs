@@ -3,7 +3,7 @@
 
 mod app_window;
 
-use crate::app_windows::{DragAnchor, PressFilter, WindowDirectory};
+use crate::app_windows::{DragAnchor, PressFilter, WindowDirectory, preview_jpeg};
 use crate::desktop_host::{
     CAPTURE_RETRY_MAX, CAPTURE_RETRY_MIN, CaptureOutage, CaptureSurface, CursorKind, CursorShape,
     DesktopImage, DisplayArea, DisplayChange, DisplayFollower, DisplayPlan, DisplaySelection,
@@ -19,14 +19,14 @@ use crate::desktop_host::{
 };
 use crate::elevation::{self, NO_ELEVATE_FLAG};
 use crate::service_pipe::{UI_PIPE_FLAG, WindowPipe};
-use app_window::{WindowCapture, WindowKey};
+use app_window::{WindowCamera, WindowCapture, WindowKey};
 use std::collections::HashSet;
 use std::error::Error;
 use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -198,6 +198,80 @@ enum InputTarget {
         key: WindowKey,
         served: (u16, u16),
     },
+}
+
+/// A JPEG picture of a window and its size, or `None` without one.
+type WindowPicture = Option<((u16, u16), Vec<u8>)>;
+
+/// Pictures of windows for viewers choosing one, made on a thread of their
+/// own so that the served picture never waits for them. See
+/// `specs/027-window-preview-cards/spec.md`.
+#[derive(Default)]
+struct WindowPictures {
+    /// Started with the first request; it ends when this is dropped.
+    worker: Option<PictureWorker>,
+    /// Windows whose pictures are being made. A request for one of them is
+    /// answered by that picture.
+    pending: HashSet<u32>,
+}
+
+/// The thread that makes the pictures: the windows to picture, and the
+/// pictures it made.
+struct PictureWorker {
+    jobs: mpsc::Sender<(u32, WindowKey)>,
+    finished: mpsc::Receiver<(u32, WindowPicture)>,
+}
+
+impl WindowPictures {
+    /// Start making a picture of window `id`.
+    fn request(&mut self, id: u32, key: WindowKey) -> Result<(), Box<dyn Error>> {
+        if self.pending.contains(&id) {
+            return Ok(());
+        }
+        let worker = match &mut self.worker {
+            Some(worker) => worker,
+            missing => {
+                let (jobs, received) = mpsc::channel::<(u32, WindowKey)>();
+                let (done, finished) = mpsc::channel();
+                thread::Builder::new()
+                    .name("topvnc-window-pictures".into())
+                    .spawn(move || {
+                        enable_thread_dpi_awareness();
+                        let mut camera = WindowCamera::default();
+                        for (id, key) in received {
+                            // Viewers show the app's name without a picture.
+                            let picture = camera
+                                .picture(key)
+                                .ok()
+                                .flatten()
+                                .and_then(|(pixels, size)| preview_jpeg(&pixels, size).ok());
+                            if done.send((id, picture)).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                missing.insert(PictureWorker { jobs, finished })
+            }
+        };
+        worker
+            .jobs
+            .send((id, key))
+            .map_err(|_| "the window picture thread stopped")?;
+        self.pending.insert(id);
+        Ok(())
+    }
+
+    /// The pictures made since the last call.
+    fn finished(&mut self) -> Vec<(u32, WindowPicture)> {
+        let Some(worker) = &self.worker else {
+            return Vec::new();
+        };
+        let finished: Vec<_> = worker.finished.try_iter().collect();
+        for (id, _) in &finished {
+            self.pending.remove(id);
+        }
+        finished
+    }
 }
 
 /// The app window viewers chose instead of a display.
@@ -560,8 +634,10 @@ pub fn serve(
         served_height,
         ..capture.placement
     }));
-    // Viewers that logged in may choose one app window instead.
+    // Viewers that logged in may choose one app window instead, from
+    // pictures of the windows.
     if app_window::supported() {
+        server.offer_window_previews();
         server.set_serve_window(None);
     }
     // Remote input is injected on its own thread so it never waits for a
@@ -663,6 +739,7 @@ fn serve_desktop(
     let mut windows = WindowDirectory::default();
     let mut list_requested = false;
     let mut listed: Option<Instant> = None;
+    let mut pictures = WindowPictures::default();
     let set_target = |next: InputTarget| {
         target
             .lock()
@@ -725,6 +802,30 @@ fn serve_desktop(
             listed = Some(Instant::now());
             let serving = window.as_ref().map(|app| app.id);
             server.set_window_list(&windows.list(app_window::open_windows(), serving));
+        }
+        // Only windows from the last list can be pictured, and minimized
+        // ones have no picture.
+        let mut published = Vec::new();
+        for id in server.take_window_preview_requests() {
+            let shown = windows
+                .find(id)
+                .map(|(key, _)| key)
+                .filter(|key| key.state() == WindowState::Live);
+            match shown.map(|key| pictures.request(id, key)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) | None => published.push((id, None)),
+            }
+        }
+        published.extend(pictures.finished());
+        for (id, picture) in published {
+            let picture = picture
+                .as_ref()
+                .map(|(size, jpeg)| (*size, jpeg.as_slice()));
+            if let Err(error) = server.set_window_preview(id, picture) {
+                report(ServerNotice::Message(format!(
+                    "Could not send a picture of a window: {error}"
+                )));
+            }
         }
 
         // Viewers share one choice of display or app window; the last

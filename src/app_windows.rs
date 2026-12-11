@@ -1,12 +1,77 @@
 //! Platform-neutral parts of serving one app window instead of a display:
 //! numbering windows for viewers, following a window that moves or is
-//! resized, and keeping input away from other windows. See
-//! `specs/026-window-streaming/spec.md`.
+//! resized, keeping input away from other windows, and the pictures
+//! viewers choose from. See `specs/026-window-streaming/spec.md` and
+//! `specs/027-window-preview-cards/spec.md`.
 
-use crate::desktop_host::{Rect, native_coordinate};
+use crate::desktop_host::{Downscaler, Rect, native_coordinate};
+use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
 use std::collections::HashMap;
+use std::io;
 use std::time::{Duration, Instant};
-use topvnc::{HostWindow, MAX_HOST_WINDOWS};
+use topvnc::{
+    HostWindow, MAX_HOST_WINDOWS, MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT,
+    MAX_WINDOW_PREVIEW_WIDTH,
+};
+
+/// JPEG qualities for window pictures, tried in order until one fits
+/// [`MAX_WINDOW_PREVIEW_BYTES`].
+const PREVIEW_QUALITIES: [u8; 3] = [75, 50, 25];
+
+/// The size of a window's picture: the window's own size, made smaller to
+/// fit [`MAX_WINDOW_PREVIEW_WIDTH`] by [`MAX_WINDOW_PREVIEW_HEIGHT`] with
+/// the same shape.
+pub fn preview_size((width, height): (u16, u16)) -> (u16, u16) {
+    let (width, height) = (u32::from(width.max(1)), u32::from(height.max(1)));
+    let (max_width, max_height) = (
+        u32::from(MAX_WINDOW_PREVIEW_WIDTH),
+        u32::from(MAX_WINDOW_PREVIEW_HEIGHT),
+    );
+    if width <= max_width && height <= max_height {
+        return (width as u16, height as u16);
+    }
+    // Whichever side is more over its limit decides.
+    let (scaled_width, scaled_height) = if width * max_height >= height * max_width {
+        (max_width, (height * max_width + width / 2) / width)
+    } else {
+        ((width * max_height + height / 2) / height, max_height)
+    };
+    (scaled_width.max(1) as u16, scaled_height.max(1) as u16)
+}
+
+/// A JPEG picture of `image`, 0x00RRGGBB pixels of `size`, for viewers
+/// choosing a window, and the picture's size.
+pub fn preview_jpeg(image: &[u32], size: (u16, u16)) -> io::Result<((u16, u16), Vec<u8>)> {
+    let pixels = usize::from(size.0) * usize::from(size.1);
+    if pixels == 0 || image.len() != pixels {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window picture has no pixels or the wrong size",
+        ));
+    }
+    let target = preview_size(size);
+    let mut small = vec![0; usize::from(target.0) * usize::from(target.1)];
+    if target == size {
+        small.copy_from_slice(image);
+    } else {
+        Downscaler::new(size, target).scale(
+            image,
+            &mut small,
+            Rect::new(0, 0, i32::from(target.0), i32::from(target.1)),
+        );
+    }
+    let bgra: Vec<u8> = small.iter().flat_map(|pixel| pixel.to_le_bytes()).collect();
+    for quality in PREVIEW_QUALITIES {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg, quality)
+            .encode(&bgra, target.0, target.1, ColorType::Bgra)
+            .map_err(|error| io::Error::other(format!("JPEG encoding failed: {error}")))?;
+        if jpeg.len() <= MAX_WINDOW_PREVIEW_BYTES {
+            return Ok((target, jpeg));
+        }
+    }
+    Err(io::Error::other("window picture is too large"))
+}
 
 /// A new window size is served once it stayed the same for this long...
 const RESIZE_SETTLE: Duration = Duration::from_millis(50);
@@ -230,6 +295,45 @@ mod tests {
 
     fn ids(windows: &[HostWindow]) -> Vec<u32> {
         windows.iter().map(|window| window.id).collect()
+    }
+
+    #[test]
+    fn pictures_keep_the_window_shape_within_the_limits() {
+        let max = (MAX_WINDOW_PREVIEW_WIDTH, MAX_WINDOW_PREVIEW_HEIGHT);
+        for (window, picture) in [
+            ((1920, 1080), (320, 180)),
+            ((1080, 1920), (135, 240)),
+            ((640, 480), max),
+            ((320, 240), max),
+            ((200, 100), (200, 100)),
+            ((8192, 1), (320, 1)),
+            ((1, 8192), (1, 240)),
+            ((0, 0), (1, 1)),
+        ] {
+            assert_eq!(preview_size(window), picture, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn pictures_are_small_jpegs_that_viewers_read() {
+        // Noise compresses badly, so the quality has to drop for the
+        // picture to fit.
+        let mut seed = 1u32;
+        let noise: Vec<u32> = (0..1600 * 1200)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed >> 8
+            })
+            .collect();
+        let ((width, height), jpeg) = preview_jpeg(&noise, (1600, 1200)).unwrap();
+        assert_eq!((width, height), (320, 240));
+        assert!(jpeg.len() <= MAX_WINDOW_PREVIEW_BYTES, "{}", jpeg.len());
+        let plain = vec![0x00c0_4080; 900 * 300];
+        let (size, jpeg) = preview_jpeg(&plain, (900, 300)).unwrap();
+        assert_eq!(size, (320, 107));
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(preview_jpeg(&plain, (900, 299)).is_err());
+        assert!(preview_jpeg(&[], (0, 0)).is_err());
     }
 
     #[test]

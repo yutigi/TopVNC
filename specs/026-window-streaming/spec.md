@@ -76,6 +76,7 @@ Choosing a window is a main feature, so it is one click away. The first version 
 - An on-screen **APPS** button, in the accent color, is left of **F8 SETTINGS** while the host offers windows. It hides with it while the pointer is locked.
 - The F8 panel has two tabs, **APPS** and **SETTINGS**. The APPS button opens the first. F8 and F8 SETTINGS open the second.
 - APPS lists **Full desktop** and then the windows, each with its first letter, app name, and title. What is served is highlighted. The panel is up to 720 pixels wide and shows 2 to 12 windows, depending on the viewer's size. The mouse wheel scrolls by single windows, and **Full desktop** stays on top. The list refreshes while it is open.
+- The windows can also be shown as cards with a picture of each window; see [spec 027](../027-window-preview-cards/spec.md).
 - The panel closes when the chosen window is live. If the host cannot capture the window, the panel stays open and the list says so.
 - Display buttons in SETTINGS are not highlighted while a window is served. Any of them switches back, like **Full desktop**, which returns to the display served before.
 - While the window is not live, a notice over the picture and the title say why.

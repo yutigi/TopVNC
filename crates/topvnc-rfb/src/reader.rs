@@ -6,17 +6,20 @@
 //! so a server cannot make it allocate more than the largest rectangle the
 //! framebuffer allows.
 
-use crate::host_windows::{parse_window_list, parse_window_status};
+use crate::host_windows::{
+    decode_window_preview, parse_window_list, parse_window_status, valid_preview_size,
+};
 use crate::protocol::{
     CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING,
     EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_MESSAGE, INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD,
     MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
-    POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
-    SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, ZLIB_ENCODING,
+    MAX_WINDOW_PREVIEW_BYTES, POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING,
+    SERVE_SCALE_ENCODING, SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, WINDOW_PREVIEW_ENCODING,
+    ZLIB_ENCODING,
 };
 use crate::{
-    CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow, invalid, tight,
-    validate_framebuffer_size,
+    CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview,
+    invalid, tight, validate_framebuffer_size,
 };
 use std::io::{self, Read};
 use std::ops::Range;
@@ -61,6 +64,14 @@ pub enum ServerMessage<'a> {
     ServeWindow(Option<ServedWindow>),
     /// The host's app windows, which the client asked for.
     WindowList(Vec<HostWindow>),
+    /// The host can send pictures of its app windows.
+    WindowPreviewOffer,
+    /// A picture of the window with this number, which the client asked
+    /// for. It is empty when the host has none.
+    WindowPreview {
+        id: u32,
+        preview: WindowPreview,
+    },
     /// Whether the host can capture its desktop.
     CaptureStatus(CaptureStatus),
     /// Whether the host's operating system accepts its injected input.
@@ -97,6 +108,13 @@ enum Parsed {
     WindowList {
         count: u16,
         entries: Range<usize>,
+    },
+    WindowPreviewOffer,
+    WindowPreview {
+        id: u32,
+        width: u16,
+        height: u16,
+        jpeg: Range<usize>,
     },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
@@ -170,6 +188,40 @@ fn window_list(data: &[u8], (x, y, width, height): (u16, u16, u16, u16)) -> io::
             Parsed::WindowList {
                 count: width,
                 entries: start..end,
+            },
+        )
+    })
+}
+
+/// A window preview rectangle, or the host's offer of previews, with this
+/// header. The JPEG length is checked before the picture is buffered.
+fn window_preview(data: &[u8], (x, y, width, height): (u16, u16, u16, u16)) -> io::Result<Step> {
+    let id = u32::from(x) << 16 | u32::from(y);
+    if id == 0 {
+        if width != 0 || height != 0 {
+            return Err(invalid("invalid window preview offer"));
+        }
+        return Ok(Step::Done(RECT_HEADER_BYTES, Parsed::WindowPreviewOffer));
+    }
+    let start = RECT_HEADER_BYTES + 4;
+    if data.len() < start {
+        return Ok(Step::Need(start));
+    }
+    let length = be32(&data[RECT_HEADER_BYTES..start]) as usize;
+    if length > MAX_WINDOW_PREVIEW_BYTES || !valid_preview_size(width, height, length != 0) {
+        return Err(invalid("invalid window preview"));
+    }
+    let end = start + length;
+    Ok(if data.len() < end {
+        Step::Need(end)
+    } else {
+        Step::Done(
+            end,
+            Parsed::WindowPreview {
+                id,
+                width,
+                height,
+                jpeg: start..end,
             },
         )
     })
@@ -328,6 +380,8 @@ impl MessageReader {
                     | Parsed::ServeDisplay(_)
                     | Parsed::ServeWindow(_)
                     | Parsed::WindowList { .. }
+                    | Parsed::WindowPreviewOffer
+                    | Parsed::WindowPreview { .. }
                     | Parsed::CaptureStatus(_)
                     | Parsed::InputStatus(_)
                     | Parsed::PointerMode(_)
@@ -357,6 +411,16 @@ impl MessageReader {
                 Parsed::WindowList { count, entries } => ServerMessage::WindowList(
                     parse_window_list(count, &self.buffer[slice(entries)])?,
                 ),
+                Parsed::WindowPreviewOffer => ServerMessage::WindowPreviewOffer,
+                Parsed::WindowPreview {
+                    id,
+                    width,
+                    height,
+                    jpeg,
+                } => ServerMessage::WindowPreview {
+                    id,
+                    preview: decode_window_preview(width, height, &self.buffer[slice(jpeg)])?,
+                },
                 Parsed::CaptureStatus(status) => ServerMessage::CaptureStatus(status),
                 Parsed::InputStatus(status) => ServerMessage::InputStatus(status),
                 Parsed::PointerMode(relative) => ServerMessage::PointerMode { relative },
@@ -488,6 +552,7 @@ impl MessageReader {
                 return pseudo(Parsed::ServeWindow(parse_window_status(x, id)?));
             }
             SERVE_WINDOW_ENCODING => return window_list(data, (x, y, width, height)),
+            WINDOW_PREVIEW_ENCODING => return window_preview(data, (x, y, width, height)),
             CAPTURE_STATUS_ENCODING => {
                 if y != 0 || width != 0 || height != 0 {
                     return Err(invalid("invalid capture status"));

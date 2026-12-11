@@ -11,3 +11,7 @@ publish = false
 des = "0.8"
 flate2 = "1.1"
 zune-jpeg = "0.5.15"
+
+[dev-dependencies]
+# Window previews are JPEG pictures made by hosts.
+jpeg-encoder = "0.7.1"
