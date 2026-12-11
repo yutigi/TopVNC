@@ -14,6 +14,32 @@ pub const CAPTURE_STATUS_ENCODING: i32 = 0x5456_4e43;
 /// system accepts the input it injects. A payload-free rectangle with `x` =
 /// [`crate::InputStatus`] code and `y` = width = height = 0.
 pub const INPUT_STATUS_ENCODING: i32 = 0x5456_4e49;
+/// TopVNC private pseudo-encoding (TVNW): the app window the host serves
+/// (`y` = 0), or the windows it can serve (`y` = [`WINDOW_LIST_KIND`]).
+/// Offered only to viewers that logged in with a password.
+pub const SERVE_WINDOW_ENCODING: i32 = 0x5456_4e57;
+/// The `y` field of a [`SERVE_WINDOW_ENCODING`] rectangle with the window
+/// list; its payload is a 32-bit length and that many bytes.
+pub const WINDOW_LIST_KIND: u16 = 1;
+pub const SERVE_WINDOW_FENCE: &[u8] = b"TopVNC.Window/1:";
+/// The most host windows one list describes.
+pub const MAX_HOST_WINDOWS: usize = 64;
+pub const MAX_WINDOW_APP_BYTES: usize = 64;
+pub const MAX_WINDOW_TITLE_BYTES: usize = 200;
+/// The largest window list payload, without its length: for each window a
+/// number, flags, and two texts with their lengths.
+pub const MAX_WINDOW_LIST_BYTES: usize =
+    MAX_HOST_WINDOWS * (4 + 1 + 1 + MAX_WINDOW_APP_BYTES + 1 + MAX_WINDOW_TITLE_BYTES);
+/// TopVNC private pseudo-encoding (TVNP): small pictures of the host's app
+/// windows, for viewers choosing one. `x` and `y` are the high and low 16
+/// bits of a window number, or both 0 for the host's offer, which has no
+/// payload. See `specs/027-window-preview-cards/spec.md`.
+pub const WINDOW_PREVIEW_ENCODING: i32 = 0x5456_4e50;
+/// The largest preview; it keeps the shape of its window.
+pub const MAX_WINDOW_PREVIEW_WIDTH: u16 = 320;
+pub const MAX_WINDOW_PREVIEW_HEIGHT: u16 = 240;
+/// The most JPEG bytes in one preview.
+pub const MAX_WINDOW_PREVIEW_BYTES: usize = 64 * 1024;
 /// The most host displays the display capability describes.
 pub const MAX_SERVED_DISPLAYS: u8 = 16;
 pub const MAX_FRAMEBUFFER_DIMENSION: u16 = 8192;

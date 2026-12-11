@@ -1,6 +1,9 @@
 //! Windows desktop host for `topvnc --serve` and the Server tab: DXGI Desktop
 //! Duplication capture, `SendInput` injection, and clipboard sync.
 
+mod app_window;
+
+use crate::app_windows::{DragAnchor, PressFilter, WindowDirectory, preview_jpeg};
 use crate::desktop_host::{
     CAPTURE_RETRY_MAX, CAPTURE_RETRY_MIN, CaptureOutage, CaptureSurface, CursorKind, CursorShape,
     DesktopImage, DisplayArea, DisplayChange, DisplayFollower, DisplayPlan, DisplaySelection,
@@ -16,19 +19,21 @@ use crate::desktop_host::{
 };
 use crate::elevation::{self, NO_ELEVATE_FLAG};
 use crate::service_pipe::{UI_PIPE_FLAG, WindowPipe};
+use app_window::{WindowCamera, WindowCapture, WindowKey};
 use std::collections::HashSet;
 use std::error::Error;
 use std::io::Write;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use topvnc::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, CaptureStatus,
-    ClientEvent, DamageRect, Framebuffer, InputStatus, ServerConfig, VncServer,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
+    BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, ClientEvent, DamageRect,
+    Framebuffer, InputStatus, ServedWindow, ServerConfig, SourceRequest, VncServer, WindowState,
 };
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -62,7 +67,7 @@ use windows_sys::Win32::Devices::Display::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, GetLastError,
-    GlobalFree, HANDLE, SetLastError,
+    GlobalFree, HANDLE, POINT, SetLastError,
 };
 use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Security::{
@@ -82,8 +87,8 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop,
-    SetThreadDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+    OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetPriorityClass, HIGH_PRIORITY_CLASS, INFINITE,
@@ -106,9 +111,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DestroyWindow, GetCursorInfo,
-    GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SetProcessDPIAware, XBUTTON1, XBUTTON2,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SetProcessDPIAware, XBUTTON1, XBUTTON2,
 };
 
 static SERVER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -129,6 +134,9 @@ const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often the monitor layout is compared, to follow displays that are
 /// plugged in, unplugged, or made primary without interrupting capture.
 const LAYOUT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+/// The shortest time between two lists of the open app windows, however
+/// often viewers ask.
+const WINDOW_LIST_INTERVAL: Duration = Duration::from_millis(250);
 /// Above this many changed rectangles, copy the whole frame to the CPU once.
 const MAX_REGION_COPIES: usize = 64;
 /// Captured regions waiting for the serving loop; beyond this they collapse
@@ -167,6 +175,206 @@ struct DisplayPlacement {
     /// served image is scaled down.
     served_width: u16,
     served_height: u16,
+}
+
+impl DisplayPlacement {
+    /// The desktop point under the center of a served pixel. This also
+    /// clamps a framebuffer briefly larger than a display that just shrank.
+    fn point(&self, x: u16, y: u16) -> (i32, i32) {
+        (
+            self.left + i32::from(native_coordinate(x, self.served_width, self.width)),
+            self.top + i32::from(native_coordinate(y, self.served_height, self.height)),
+        )
+    }
+}
+
+/// Where remote input goes. Shared with the input thread.
+#[derive(Debug, Clone, Copy)]
+enum InputTarget {
+    Display(DisplayPlacement),
+    /// One app window, which viewers see at `served` pixels. Input must not
+    /// reach other windows: viewers cannot see those.
+    Window {
+        key: WindowKey,
+        served: (u16, u16),
+    },
+}
+
+/// A JPEG picture of a window and its size, or `None` without one.
+type WindowPicture = Option<((u16, u16), Vec<u8>)>;
+
+/// Pictures of windows for viewers choosing one, made on a thread of their
+/// own so that the served picture never waits for them. See
+/// `specs/027-window-preview-cards/spec.md`.
+#[derive(Default)]
+struct WindowPictures {
+    /// Started with the first request; it ends when this is dropped.
+    worker: Option<PictureWorker>,
+    /// Windows whose pictures are being made. A request for one of them is
+    /// answered by that picture.
+    pending: HashSet<u32>,
+}
+
+/// The thread that makes the pictures: the windows to picture, and the
+/// pictures it made.
+struct PictureWorker {
+    jobs: mpsc::Sender<(u32, WindowKey)>,
+    finished: mpsc::Receiver<(u32, WindowPicture)>,
+}
+
+impl WindowPictures {
+    /// Start making a picture of window `id`.
+    fn request(&mut self, id: u32, key: WindowKey) -> Result<(), Box<dyn Error>> {
+        if self.pending.contains(&id) {
+            return Ok(());
+        }
+        let worker = match &mut self.worker {
+            Some(worker) => worker,
+            missing => {
+                let (jobs, received) = mpsc::channel::<(u32, WindowKey)>();
+                let (done, finished) = mpsc::channel();
+                thread::Builder::new()
+                    .name("topvnc-window-pictures".into())
+                    .spawn(move || {
+                        enable_thread_dpi_awareness();
+                        let mut camera = WindowCamera::default();
+                        for (id, key) in received {
+                            // Viewers show the app's name without a picture.
+                            let picture = camera
+                                .picture(key)
+                                .ok()
+                                .flatten()
+                                .and_then(|(pixels, size)| preview_jpeg(&pixels, size).ok());
+                            if done.send((id, picture)).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                missing.insert(PictureWorker { jobs, finished })
+            }
+        };
+        worker
+            .jobs
+            .send((id, key))
+            .map_err(|_| "the window picture thread stopped")?;
+        self.pending.insert(id);
+        Ok(())
+    }
+
+    /// The pictures made since the last call.
+    fn finished(&mut self) -> Vec<(u32, WindowPicture)> {
+        let Some(worker) = &self.worker else {
+            return Vec::new();
+        };
+        let finished: Vec<_> = worker.finished.try_iter().collect();
+        for (id, _) in &finished {
+            self.pending.remove(id);
+        }
+        finished
+    }
+}
+
+/// The app window viewers chose instead of a display.
+struct ServedApp {
+    /// Its number in the list viewers get.
+    id: u32,
+    key: WindowKey,
+    /// `None` after capture failed, until it is tried again, and once the
+    /// window closed.
+    capture: Option<WindowCapture>,
+    closed: bool,
+    next_retry: Instant,
+    retry_delay: Duration,
+    desktop_checked: Instant,
+    /// The lock screen or an administrator prompt is shown.
+    secure_desktop: bool,
+}
+
+impl ServedApp {
+    /// Show the window on the host and start capturing it.
+    fn open(id: u32, key: WindowKey) -> Result<Self, Box<dyn Error>> {
+        key.show();
+        Ok(Self {
+            id,
+            key,
+            capture: Some(WindowCapture::new(key)?),
+            closed: false,
+            next_retry: Instant::now(),
+            retry_delay: CAPTURE_RETRY_MIN,
+            desktop_checked: Instant::now(),
+            secure_desktop: false,
+        })
+    }
+
+    /// What viewers are told about the window. One that closed stays closed,
+    /// even if Windows gives its handle to another one.
+    fn served(&mut self) -> ServedWindow {
+        let state = match self.key.state() {
+            _ if self.closed => WindowState::Closed,
+            WindowState::Closed => {
+                self.closed = true;
+                self.capture = None;
+                WindowState::Closed
+            }
+            WindowState::Live if self.capture.is_none() => WindowState::Unavailable,
+            state => state,
+        };
+        ServedWindow { id: self.id, state }
+    }
+
+    /// What viewers that do not know about app windows are told, or why a
+    /// window that is open does not change.
+    fn capture_status(&mut self, state: WindowState) -> CaptureStatus {
+        if self.desktop_checked.elapsed() >= LAYOUT_CHECK_INTERVAL {
+            self.desktop_checked = Instant::now();
+            self.secure_desktop = secure_desktop_shown();
+        }
+        match state {
+            _ if self.secure_desktop => CaptureStatus::SecureDesktop,
+            WindowState::Live => CaptureStatus::Live,
+            _ => CaptureStatus::Unavailable,
+        }
+    }
+
+    /// Start a capture that failed again, once it is time.
+    fn retry(&mut self) {
+        if self.capture.is_some()
+            || Instant::now() < self.next_retry
+            || self.key.state() != WindowState::Live
+        {
+            return;
+        }
+        match WindowCapture::new(self.key) {
+            Ok(capture) => {
+                self.capture = Some(capture);
+                self.retry_delay = CAPTURE_RETRY_MIN;
+            }
+            Err(_) => {
+                self.next_retry = Instant::now() + self.retry_delay;
+                self.retry_delay = (self.retry_delay * 2).min(CAPTURE_RETRY_MAX);
+            }
+        }
+    }
+
+    /// Wait up to one frame interval for changes; see
+    /// [`WindowCapture::next_frame`]. A failure stops this capture.
+    fn next_frame(
+        &mut self,
+        framebuffer: &mut Framebuffer,
+        damage: &mut Vec<Rect>,
+    ) -> Result<bool, Box<dyn Error>> {
+        self.retry();
+        let Some(capture) = &self.capture else {
+            thread::sleep(FRAME_TIMEOUT);
+            return Ok(false);
+        };
+        let result = capture.next_frame(framebuffer, damage);
+        if result.is_err() {
+            self.capture = None;
+            self.next_retry = Instant::now() + self.retry_delay;
+        }
+        result
+    }
 }
 
 /// What viewers see: the captured image itself, or a downscaled copy.
@@ -421,11 +629,17 @@ pub fn serve(
     if let Some(notice) = plan.fallback_notice() {
         report(ServerNotice::Message(notice));
     }
-    let placement = Mutex::new(DisplayPlacement {
+    let target = Mutex::new(InputTarget::Display(DisplayPlacement {
         served_width,
         served_height,
         ..capture.placement
-    });
+    }));
+    // Viewers that logged in may choose one app window instead, from
+    // pictures of the windows.
+    if app_window::supported() {
+        server.offer_window_previews();
+        server.set_serve_window(None);
+    }
     // Remote input is injected on its own thread so it never waits for a
     // frame to be captured or copied.
     let remote_clipboard_sequence = AtomicU32::new(0);
@@ -452,7 +666,7 @@ pub fn serve(
                 enable_thread_dpi_awareness();
                 run_input(
                     &server,
-                    &placement,
+                    &target,
                     &remote_clipboard_sequence,
                     shutdown,
                     report,
@@ -468,7 +682,7 @@ pub fn serve(
             capture,
             framebuffer,
             served,
-            &placement,
+            &target,
             &remote_clipboard_sequence,
             shutdown,
             report,
@@ -495,7 +709,7 @@ fn serve_desktop(
     capture: DesktopCapture,
     mut framebuffer: Framebuffer,
     mut served: ServedImage,
-    placement: &Mutex<DisplayPlacement>,
+    target: &Mutex<InputTarget>,
     remote_clipboard_sequence: &AtomicU32,
     shutdown: &AtomicBool,
     report: &(dyn Fn(ServerNotice) + Sync),
@@ -518,8 +732,29 @@ fn serve_desktop(
     let mut outage = CaptureOutage::default();
     // The picture the stopped capture served, which viewers still see.
     let mut previous_picture: Option<CapturePicture> = None;
+    // The app window served instead of a display. It stays chosen when it is
+    // minimized, closes, or cannot be captured: only a viewer's request goes
+    // back to showing the whole desktop.
+    let mut window: Option<ServedApp> = None;
+    let mut windows = WindowDirectory::default();
+    let mut list_requested = false;
+    let mut listed: Option<Instant> = None;
+    let mut pictures = WindowPictures::default();
+    let set_target = |next: InputTarget| {
+        target
+            .lock()
+            .map(|mut target| *target = next)
+            .map_err(|_| "input target lock poisoned")
+    };
     while !shutdown.load(Ordering::Acquire) {
-        if capture.is_none() {
+        if let Some(app) = &mut window {
+            let state = app.served();
+            server.set_serve_window(Some(state));
+            match app.capture_status(state.state) {
+                CaptureStatus::Live => outage.resumed(),
+                status => outage.failed(status, Instant::now()),
+            }
+        } else if capture.is_none() {
             outage.stopped(Instant::now());
         }
         // Viewers keep the last picture while capture is stopped; tell them
@@ -527,8 +762,12 @@ fn serve_desktop(
         server.set_capture_status(outage.status(Instant::now()));
         server.set_relative_pointer(match mouse {
             // Games that turn the camera with the mouse hide the cursor;
-            // ask viewers for relative motion while it stays hidden.
-            MouseMode::Auto => pointer_mode.update(cursor_showing(), Instant::now()),
+            // ask viewers for relative motion while it stays hidden. Another
+            // app than the one served may hide it, too.
+            MouseMode::Auto => {
+                let elsewhere = window.as_ref().is_some_and(|app| !app.key.is_in_front());
+                pointer_mode.update(elsewhere || cursor_showing(), Instant::now())
+            }
             MouseMode::Relative => true,
             MouseMode::Absolute => false,
         });
@@ -557,16 +796,109 @@ fn serve_desktop(
             }
         }
 
-        // Viewers share one display choice; the last request wins.
-        let mut change = DisplayChange::None;
-        if let Some(request) = server.take_display_request() {
-            let before = follower.selection();
-            change = follower.request(request, attached_areas);
-            if follower.selection() != before {
+        list_requested |= server.take_window_list_request();
+        if list_requested && listed.is_none_or(|at| at.elapsed() >= WINDOW_LIST_INTERVAL) {
+            list_requested = false;
+            listed = Some(Instant::now());
+            let serving = window.as_ref().map(|app| app.id);
+            server.set_window_list(&windows.list(app_window::open_windows(), serving));
+        }
+        // Only windows from the last list can be pictured, and minimized
+        // ones have no picture.
+        let mut published = Vec::new();
+        for id in server.take_window_preview_requests() {
+            let shown = windows
+                .find(id)
+                .map(|(key, _)| key)
+                .filter(|key| key.state() == WindowState::Live);
+            match shown.map(|key| pictures.request(id, key)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) | None => published.push((id, None)),
+            }
+        }
+        published.extend(pictures.finished());
+        for (id, picture) in published {
+            let picture = picture
+                .as_ref()
+                .map(|(size, jpeg)| (*size, jpeg.as_slice()));
+            if let Err(error) = server.set_window_preview(id, picture) {
                 report(ServerNotice::Message(format!(
-                    "A viewer asked for {}.",
-                    follower.selection()
+                    "Could not send a picture of a window: {error}"
                 )));
+            }
+        }
+
+        // Viewers share one choice of display or app window; the last
+        // request wins.
+        let mut change = DisplayChange::None;
+        match server.take_source_request() {
+            None => {}
+            Some(SourceRequest::Display(request)) => {
+                let before = follower.selection();
+                change = follower.request(request, attached_areas);
+                let leaves_window = window.take().is_some();
+                if leaves_window {
+                    server.set_serve_window(None);
+                    // No display was captured meanwhile.
+                    change = DisplayChange::Restart;
+                }
+                if leaves_window || follower.selection() != before {
+                    report(ServerNotice::Message(format!(
+                        "A viewer asked for {}.",
+                        follower.selection()
+                    )));
+                }
+            }
+            Some(SourceRequest::Window(id)) => {
+                // The window may have closed since it was listed.
+                let chosen = windows
+                    .find(id)
+                    .filter(|(key, _)| key.state() != WindowState::Closed)
+                    .map(|(key, app)| (key, app.to_owned()));
+                let serving = window
+                    .as_ref()
+                    .is_some_and(|app| app.id == id && app.capture.is_some());
+                if let Some((key, _)) = chosen.as_ref().filter(|_| serving) {
+                    key.show();
+                } else if let Some((key, app)) = chosen {
+                    match ServedApp::open(id, key) {
+                        Ok(opened) => {
+                            let (width, height) = served.size(&framebuffer);
+                            set_target(InputTarget::Window {
+                                key,
+                                served: (width, height),
+                            })?;
+                            window = Some(opened);
+                            windows.set_capture_failed(id, false);
+                            // The display is not captured meanwhile. Viewers
+                            // will need its whole picture again.
+                            if let Some(picture) =
+                                capture.take().and_then(DesktopCapture::into_picture)
+                            {
+                                previous_picture = Some(picture);
+                            }
+                            if let Some(picture) = &mut previous_picture {
+                                picture.pending = vec![picture.image.bounds()];
+                            }
+                            follower.stopped();
+                            report(ServerNotice::Message(format!(
+                                "A viewer asked for a window of {app}. Viewers see only that \
+                                 window."
+                            )));
+                            continue;
+                        }
+                        Err(error) => {
+                            // Viewers keep what they see, and the next list
+                            // marks the window.
+                            windows.set_capture_failed(id, true);
+                            list_requested = true;
+                            report(ServerNotice::Message(format!(
+                                "A viewer asked for a window of {app}, which could not be \
+                                 captured: {error}"
+                            )));
+                        }
+                    }
+                }
             }
         }
         // Plugging, unplugging, or choosing another primary display does not
@@ -610,7 +942,43 @@ fn serve_desktop(
             }
         }
 
-        let Some(active) = capture.as_mut() else {
+        damage.clear();
+        if let Some(app) = &mut window {
+            match app.next_frame(&mut framebuffer, &mut damage) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let size = (framebuffer.width() as u16, framebuffer.height() as u16);
+                    served = ServedImage::new(size, scale)?;
+                    let (width, height) = served.size(&framebuffer);
+                    set_target(InputTarget::Window {
+                        key: app.key,
+                        served: (width, height),
+                    })?;
+                    report(ServerNotice::Resized { width, height });
+                }
+                // A window that closed is no failure; viewers see its state.
+                Err(_) if app.key.state() == WindowState::Closed => {}
+                Err(error) => report(ServerNotice::Message(format!(
+                    "Capture of the app window paused: {error}"
+                ))),
+            }
+        } else if let Some(active) = &capture {
+            if let Err(error) = active.next_frame(framebuffer.pixels_mut(), &mut damage) {
+                // Desktop switches (UAC, lock screen), mode changes, unplugged
+                // displays, and driver resets all invalidate duplication; keep
+                // serving the last image and recreate capture.
+                report(ServerNotice::Message(format!(
+                    "Desktop capture paused: {error}"
+                )));
+                last_capture_error = error.to_string();
+                if let Some(picture) = capture.take().and_then(DesktopCapture::into_picture) {
+                    previous_picture = Some(picture);
+                }
+                follower.stopped();
+                next_retry = Instant::now() + retry_delay;
+                continue;
+            }
+        } else {
             if Instant::now() < next_retry {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -634,13 +1002,11 @@ fn serve_desktop(
                         report(ServerNotice::Resized { width, height });
                     }
                     let (served_width, served_height) = served.size(&framebuffer);
-                    *placement
-                        .lock()
-                        .map_err(|_| "display placement lock poisoned")? = DisplayPlacement {
+                    set_target(InputTarget::Display(DisplayPlacement {
                         served_width,
                         served_height,
                         ..recreated.placement
-                    };
+                    }))?;
                     server.set_serve_display(plan.announcement());
                     report(ServerNotice::Message(
                         plan.fallback_notice()
@@ -667,34 +1033,21 @@ fn serve_desktop(
                 }
             }
             continue;
-        };
-        damage.clear();
-        if let Err(error) = active.next_frame(framebuffer.pixels_mut(), &mut damage) {
-            // Desktop switches (UAC, lock screen), mode changes, unplugged
-            // displays, and driver resets all invalidate duplication; keep
-            // serving the last image and recreate capture.
-            report(ServerNotice::Message(format!(
-                "Desktop capture paused: {error}"
-            )));
-            last_capture_error = error.to_string();
-            if let Some(picture) = capture.take().and_then(DesktopCapture::into_picture) {
-                previous_picture = Some(picture);
-            }
-            follower.stopped();
-            next_retry = Instant::now() + retry_delay;
-            continue;
         }
         let requested_scale = f32::from(server.requested_serve_scale()) / 100.0;
         let scale_changed = requested_scale != scale;
         if scale_changed {
             scale = requested_scale;
-            served = ServedImage::new((active.placement.width, active.placement.height), scale)?;
+            let size = (framebuffer.width() as u16, framebuffer.height() as u16);
+            served = ServedImage::new(size, scale)?;
             let (width, height) = served.size(&framebuffer);
-            let mut target = placement
-                .lock()
-                .map_err(|_| "display placement lock poisoned")?;
-            target.served_width = width;
-            target.served_height = height;
+            match &mut *target.lock().map_err(|_| "input target lock poisoned")? {
+                InputTarget::Display(placement) => {
+                    placement.served_width = width;
+                    placement.served_height = height;
+                }
+                InputTarget::Window { served, .. } => *served = (width, height),
+            }
             report(ServerNotice::Resized { width, height });
         }
         if scale_changed {
@@ -781,6 +1134,18 @@ fn follow_input_desktop() -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether the lock screen or an administrator prompt is shown instead of
+/// the desktop with the app windows. Only the host agent may open it.
+fn secure_desktop_shown() -> bool {
+    let input = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if input.is_null() {
+        return true;
+    }
+    let name = desktop_name(input);
+    unsafe { CloseDesktop(input) };
+    name.is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"))
+}
+
 /// A desktop's name, such as `Default` or `Winlogon`.
 fn desktop_name(desktop: HDESK) -> Option<String> {
     if desktop.is_null() {
@@ -817,9 +1182,120 @@ fn enable_dpi_awareness() {
     }
 }
 
+/// Keeps input away from windows viewers do not see while an app window is
+/// served.
+#[derive(Default)]
+struct WindowInput {
+    served: Option<WindowKey>,
+    anchor: DragAnchor,
+    /// Also follows the buttons while a display is served: a press that was
+    /// dropped must not appear when viewers switch to one.
+    presses: PressFilter,
+    /// The last press was dropped because it would have reached another
+    /// window. Motion still works then, but is no sign that input does.
+    refused: bool,
+}
+
+impl WindowInput {
+    fn follow(&mut self, target: InputTarget) {
+        let served = match target {
+            InputTarget::Display(_) => None,
+            InputTarget::Window { key, .. } => Some(key),
+        };
+        if served != self.served {
+            self.served = served;
+            self.anchor.reset();
+            self.refused = false;
+        }
+    }
+
+    /// Whether a press reaches the window; `reaches` may bring it to the
+    /// front. Viewers already see why a hidden or closed one takes none.
+    fn admit(&mut self, key: WindowKey, reaches: impl FnOnce() -> bool) -> bool {
+        if key.state() != WindowState::Live {
+            return false;
+        }
+        self.refused = !reaches();
+        !self.refused
+    }
+
+    /// The buttons of an event that may be injected with the pointer at
+    /// `point`, if that is known.
+    fn buttons(
+        &mut self,
+        client_id: u64,
+        buttons: u16,
+        key: WindowKey,
+        point: impl FnOnce() -> Option<(i32, i32)>,
+        in_front: bool,
+    ) -> u16 {
+        const WHEEL: u16 =
+            BUTTON_WHEEL_UP | BUTTON_WHEEL_DOWN | BUTTON_WHEEL_LEFT | BUTTON_WHEEL_RIGHT;
+        let mut presses = std::mem::take(&mut self.presses);
+        let admitted = presses.filter(client_id, buttons, |pressed| {
+            self.admit(key, || {
+                point()
+                    .is_some_and(|point| key.admit_pointer(point, in_front || pressed & WHEEL != 0))
+            })
+        });
+        self.presses = presses;
+        admitted
+    }
+
+    /// Inject a pointer event at pixel (`x`, `y`) of the window's picture.
+    fn pointer(
+        &mut self,
+        input: &mut RemoteInputState<KeyIdentity>,
+        (key, served): (WindowKey, (u16, u16)),
+        client_id: u64,
+        buttons: u16,
+        position: (u16, u16),
+    ) -> std::io::Result<bool> {
+        let area = key.live_area();
+        let point = area.map(|area| self.anchor.place(position, served, area));
+        let buttons = self.buttons(client_id, buttons, key, || point, false);
+        let transition = input.pointer_event(client_id, buttons);
+        if let (Some(area), Some(point)) = (area, point) {
+            self.anchor.hold(transition.buttons != 0, area);
+            inject_pointer(point, transition)
+        } else {
+            // Nothing to point at, but held buttons can be released.
+            self.anchor.reset();
+            send_inputs(&change_inputs(transition))
+        }
+    }
+
+    /// Inject relative motion, as games use it. The pointer is where the
+    /// game keeps it, so it is moved before a press is judged.
+    fn relative_pointer(
+        &mut self,
+        input: &mut RemoteInputState<KeyIdentity>,
+        key: WindowKey,
+        client_id: u64,
+        buttons: u16,
+        (dx, dy): (i32, i32),
+    ) -> std::io::Result<bool> {
+        let moved = if key.state() == WindowState::Live {
+            inject_relative_pointer(dx, dy, PointerTransition::default())
+        } else {
+            Ok(false)
+        };
+        let buttons = self.buttons(client_id, buttons, key, cursor_position, true);
+        let transition = input.pointer_event(client_id, buttons);
+        let changed = send_inputs(&change_inputs(transition))?;
+        Ok(moved? || changed)
+    }
+}
+
+/// Where the pointer is on the desktop.
+fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+}
+
 fn run_input(
     server: &VncServer,
-    placement: &Mutex<DisplayPlacement>,
+    target: &Mutex<InputTarget>,
     remote_clipboard_sequence: &AtomicU32,
     shutdown: &AtomicBool,
     report: &(dyn Fn(ServerNotice) + Sync),
@@ -830,6 +1306,7 @@ fn run_input(
     // while input is rejected, such as on every rejected mouse movement.
     let mut foreground_checked: Option<Instant> = None;
     let mut desktop_checked: Option<Instant> = None;
+    let mut window = WindowInput::default();
     while !shutdown.load(Ordering::Acquire) {
         let event = match server.recv_event_timeout(INPUT_POLL_INTERVAL) {
             Ok(event) => event,
@@ -858,6 +1335,10 @@ fn run_input(
             let _ = follow_input_desktop();
         }
         let mut injection = Ok(false);
+        let Ok(target) = target.lock().map(|target| *target) else {
+            break;
+        };
+        window.follow(target);
         match event {
             ClientEvent::Key {
                 client_id,
@@ -872,8 +1353,18 @@ fn run_input(
                     // Injected Ctrl+Alt+Delete does nothing; the service
                     // starts it. Delete is not pressed, so not released.
                     request();
-                } else if input.0.key_event(client_id, key, down) {
-                    injection = inject_key(key, down);
+                } else {
+                    // Releases are always delivered; those of dropped
+                    // presses have nothing to release.
+                    let admitted = match target {
+                        InputTarget::Window { key: served, .. } if down => {
+                            window.admit(served, || served.admit_keys())
+                        }
+                        _ => true,
+                    };
+                    if admitted && input.0.key_event(client_id, key, down) {
+                        injection = inject_key(key, down);
+                    }
                 }
             }
             ClientEvent::Pointer {
@@ -882,10 +1373,16 @@ fn run_input(
                 x,
                 y,
             } => {
-                let transition = input.0.pointer_event(client_id, buttons);
-                if let Ok(placement) = placement.lock() {
-                    injection = inject_pointer(*placement, x, y, transition);
-                }
+                injection = match target {
+                    InputTarget::Display(placement) => {
+                        let buttons = window.presses.filter(client_id, buttons, |_| true);
+                        let transition = input.0.pointer_event(client_id, buttons);
+                        inject_pointer(placement.point(x, y), transition)
+                    }
+                    InputTarget::Window { key, served } => {
+                        window.pointer(&mut input.0, (key, served), client_id, buttons, (x, y))
+                    }
+                };
             }
             ClientEvent::RelativePointer {
                 client_id,
@@ -893,10 +1390,19 @@ fn run_input(
                 dx,
                 dy,
             } => {
-                let transition = input.0.pointer_event(client_id, buttons);
-                injection = inject_relative_pointer(dx, dy, transition);
+                injection = match target {
+                    InputTarget::Display(_) => {
+                        let buttons = window.presses.filter(client_id, buttons, |_| true);
+                        let transition = input.0.pointer_event(client_id, buttons);
+                        inject_relative_pointer(dx, dy, transition)
+                    }
+                    InputTarget::Window { key, .. } => {
+                        window.relative_pointer(&mut input.0, key, client_id, buttons, (dx, dy))
+                    }
+                };
             }
             ClientEvent::ClientDisconnected { client_id } => {
+                window.presses.disconnect(client_id);
                 let (released, previous, buttons) = input.0.disconnect(client_id);
                 for key in released {
                     injection = inject_key(key, false).and(injection);
@@ -917,6 +1423,11 @@ fn run_input(
                 }
             }
         }
+        if window.refused {
+            injection = injection.and(Err(std::io::Error::other(
+                "another window is in front of the one viewers see",
+            )));
+        }
         // Report each new cause without flooding the UI on mouse motion. A
         // rejection must remain visible until an actual injection succeeds.
         match injection {
@@ -933,10 +1444,12 @@ fn run_input(
                         server.set_input_status(status);
                     }
                     if new_cause {
-                        report(ServerNotice::Message(rejection_message(
-                            &error,
-                            app.as_ref(),
-                        )));
+                        let elevated = app.as_ref().is_some_and(|app| app.elevated);
+                        report(ServerNotice::Message(if window.refused && !elevated {
+                            WINDOW_REFUSED.into()
+                        } else {
+                            rejection_message(&error, app.as_ref())
+                        }));
                     }
                 }
             }
@@ -1035,6 +1548,11 @@ fn rejection_status(app: Option<&ForegroundApp>) -> InputStatus {
         InputStatus::Rejected
     }
 }
+
+/// What the host is told when input would reach a window viewers do not see.
+const WINDOW_REFUSED: &str = "Dropped remote input: another window covers the app window viewers \
+     see and could not be moved behind it, for example because it always stays on top. Move that \
+     window, or choose a display in the viewer.";
 
 /// What the host is told when Windows rejects input while `app` is in front.
 fn rejection_message(error: &std::io::Error, app: Option<&ForegroundApp>) -> String {
@@ -1385,26 +1903,8 @@ impl Drop for HostScheduling {
     }
 }
 
-fn inject_pointer(
-    placement: DisplayPlacement,
-    x: u16,
-    y: u16,
-    transition: PointerTransition,
-) -> std::io::Result<bool> {
-    // Served pixels map to the display pixel under their center; this also
-    // clamps a framebuffer briefly larger than a display that just shrank.
-    let x = placement.left
-        + i32::from(native_coordinate(
-            x,
-            placement.served_width,
-            placement.width,
-        ));
-    let y = placement.top
-        + i32::from(native_coordinate(
-            y,
-            placement.served_height,
-            placement.height,
-        ));
+/// Move the pointer to a point on the desktop, then change its buttons.
+fn inject_pointer((x, y): (i32, i32), transition: PointerTransition) -> std::io::Result<bool> {
     let (virtual_left, virtual_top, virtual_width, virtual_height) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1605,13 +2105,48 @@ impl CaptureShared {
         }
     }
 
+    fn lock(&self) -> Result<MutexGuard<'_, CaptureState>, &'static str> {
+        self.state.lock().map_err(|_| "capture state lock poisoned")
+    }
+
+    /// Capture stopped; the serving loop learns why.
+    fn fail(&self, error: &dyn Error) {
+        if let Ok(mut state) = self.state.lock() {
+            state.error.get_or_insert_with(|| error.to_string());
+        }
+        self.changed.notify_all();
+    }
+
+    /// Wait up to one frame interval for changes.
+    fn wait_for_change(&self) -> Result<MutexGuard<'_, CaptureState>, Box<dyn Error>> {
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(self.lock()?, FRAME_TIMEOUT, |state| {
+                !state.changed && state.error.is_none()
+            })
+            .map_err(|_| "capture state lock poisoned")?;
+        match state.error.take() {
+            Some(error) => Err(error.into()),
+            None => Ok(state),
+        }
+    }
+
     /// Duplication can start successfully on an output that never delivers
     /// a frame. Wait for a frame from every output before declaring it live.
     fn wait_for_first_frames(&self, timeout: Duration) -> Result<(), Box<dyn Error>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "capture state lock poisoned")?;
+        match self.missing_first_frames(timeout)? {
+            0 => Ok(()),
+            missing => Err(format!(
+                "{missing} display(s) did not deliver their first desktop image before the capture timeout"
+            )
+            .into()),
+        }
+    }
+
+    /// How many captures have not delivered their first frame after
+    /// `timeout` at the latest.
+    fn missing_first_frames(&self, timeout: Duration) -> Result<usize, Box<dyn Error>> {
+        let state = self.lock()?;
         let (mut state, _) = self
             .changed
             .wait_timeout_while(state, timeout, |state| {
@@ -1621,14 +2156,7 @@ impl CaptureShared {
         if let Some(error) = state.error.take() {
             return Err(error.into());
         }
-        if state.first_frames_pending != 0 {
-            return Err(format!(
-                "{} display(s) did not deliver their first desktop image before the capture timeout",
-                state.first_frames_pending
-            )
-            .into());
-        }
-        Ok(())
+        Ok(state.first_frames_pending)
     }
 }
 
@@ -1643,6 +2171,16 @@ struct CaptureState {
     pointer: PointerOwner,
     /// Why a display's capture stopped; the whole capture is then recreated.
     error: Option<String>,
+}
+
+impl CaptureState {
+    /// Draw what changed since the last call into `output`, pixels of the
+    /// image's size, and append the regions to `damage`.
+    fn present(&mut self, output: &mut [u32], damage: &mut Vec<Rect>) {
+        self.image.present(&self.captured, output, damage);
+        self.captured.clear();
+        self.changed = false;
+    }
 }
 
 /// Capture cannot start for a reason viewers are told.
@@ -1806,26 +2344,9 @@ impl DesktopCapture {
     /// draw them into `output`, the captured-size framebuffer pixels, and
     /// append the regions that changed to `damage`.
     fn next_frame(&self, output: &mut [u32], damage: &mut Vec<Rect>) -> Result<(), Box<dyn Error>> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .map_err(|_| "capture state lock poisoned")?;
-        let (mut state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(state, FRAME_TIMEOUT, |state| {
-                !state.changed && state.error.is_none()
-            })
-            .map_err(|_| "capture state lock poisoned")?;
-        if let Some(error) = state.error.take() {
-            return Err(error.into());
-        }
+        let mut state = self.shared.wait_for_change()?;
         if state.changed {
-            let state = &mut *state;
-            state.image.present(&state.captured, output, damage);
-            state.captured.clear();
-            state.changed = false;
+            state.present(output, damage);
         }
         Ok(())
     }
@@ -1886,10 +2407,7 @@ fn capture_output(mut output: OutputCapture, shared: &CaptureShared, stop: &Atom
     let _ = follow_input_desktop();
     while !stop.load(Ordering::Acquire) {
         if let Err(error) = output.next_frame(shared) {
-            if let Ok(mut state) = shared.state.lock() {
-                state.error.get_or_insert_with(|| error.to_string());
-            }
-            shared.changed.notify_all();
+            shared.fail(error.as_ref());
             return;
         }
     }
@@ -2246,30 +2764,36 @@ impl OutputCapture {
         {
             return Ok(texture.clone());
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))?
-        };
-        let staging = staging.ok_or("Direct3D did not create a staging texture")?;
+        let staging = staging_texture(&self.device, width, height)?;
         self.staging = Some((staging.clone(), width, height));
         Ok(staging)
     }
+}
+
+/// A texture that the CPU can read once captured pixels were copied into it.
+fn staging_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, Box<dyn Error>> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+    Ok(staging.ok_or("Direct3D did not create a staging texture")?)
 }
 
 /// Read one kind of frame metadata into `buffer`, growing it when DXGI asks
@@ -3576,6 +4100,62 @@ mod tests {
                 now.len()
             );
         });
+    }
+
+    /// Serve the main display on loopback while `viewer` runs with the
+    /// host's address and served size.
+    pub(super) fn serve_for_test(
+        password: Option<&str>,
+        viewer: impl FnOnce(std::net::SocketAddr, u16, u16),
+    ) {
+        let shutdown = AtomicBool::new(false);
+        let (notices, receiver) = std::sync::mpsc::channel();
+        let notices = Mutex::new(notices);
+        let report = |notice: ServerNotice| {
+            if let ServerNotice::Message(message) = &notice {
+                println!("host: {message}");
+            }
+            let _ = notices.lock().unwrap().send(notice);
+        };
+        let options = ServeOptions {
+            tls: topvnc::transport::TlsOptions {
+                unencrypted: true,
+                ..Default::default()
+            },
+            address: "127.0.0.1:0".into(),
+            allow_insecure: password.is_none(),
+            ..parse_serve_arguments(&[]).unwrap()
+        };
+        thread::scope(|scope| {
+            let host = scope.spawn(|| {
+                serve(options, password.map(str::to_owned), &shutdown, &report)
+                    .map_err(|error| error.to_string())
+            });
+            // Also stops the host when `viewer` panics.
+            let _stop = StopHost(&shutdown);
+            let (address, width, height) = loop {
+                if let ServerNotice::Serving {
+                    address,
+                    width,
+                    height,
+                    ..
+                } = receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+                {
+                    break (address, width, height);
+                }
+            };
+            viewer(address, width, height);
+            shutdown.store(true, Ordering::Release);
+            host.join().unwrap().unwrap();
+        });
+    }
+
+    struct StopHost<'a>(&'a AtomicBool);
+
+    impl Drop for StopHost<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
     }
 
     /// Serves all displays on loopback, then has a viewer switch to each

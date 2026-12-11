@@ -17,11 +17,15 @@ use topvnc_rfb::protocol::*;
 pub use topvnc_rfb::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
     BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, DamageRect, Encoding,
-    Framebuffer, InputStatus, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS,
-    MAX_SERVED_DISPLAYS, Security, ServedDisplays, ServerInfo, encoding_name, negotiate,
-    negotiate_with_encoding,
+    Framebuffer, HostWindow, InputStatus, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS,
+    MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS, MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT,
+    MAX_WINDOW_PREVIEW_WIDTH, Security, ServedDisplays, ServedWindow, ServerInfo, WindowPreview,
+    WindowState, encoding_name, negotiate, negotiate_with_encoding,
 };
-use topvnc_rfb::{Decoded, InputState, MessageReader, RectDecoder, ServerMessage};
+use topvnc_rfb::{
+    Decoded, InputState, MessageReader, RectDecoder, ServerMessage, WindowRequest,
+    parse_window_request, window_status_fields,
+};
 
 mod listeners;
 pub use listeners::{ListenerId, ListenerSecurity, ServerListeners};
@@ -30,10 +34,10 @@ pub mod transport;
 use transport::NativeStream;
 mod tight;
 use tight::TightSettings;
+mod window_offer;
+pub use window_offer::SourceRequest;
+use window_offer::WindowOffer;
 
-/// Marks a stored display request, so display 0 (all) is distinguishable
-/// from no request.
-const DISPLAY_REQUEST_PENDING: u16 = 0x100;
 const MAX_CLIENT_CLIPBOARD_BYTES: usize = 1_048_576;
 const SERVER_TILE_SIZE: usize = 64;
 const SERVER_EVENT_QUEUE_CAPACITY: usize = 64;
@@ -601,7 +605,8 @@ pub struct VncServer {
     serve_scale: Arc<std::sync::atomic::AtomicU8>,
     requested_serve_scale: Arc<std::sync::atomic::AtomicU8>,
     serve_display: Arc<std::sync::atomic::AtomicU16>,
-    requested_display: Arc<std::sync::atomic::AtomicU16>,
+    requested_source: Arc<Mutex<Option<SourceRequest>>>,
+    windows: Arc<WindowOffer>,
     /// The [`CaptureStatus`] code viewers are told.
     capture_status: Arc<std::sync::atomic::AtomicU16>,
     /// The [`InputStatus`] code viewers are told.
@@ -892,7 +897,8 @@ impl VncServer {
             serve_scale: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             requested_serve_scale: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             serve_display: Arc::new(std::sync::atomic::AtomicU16::new(0)),
-            requested_display: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            requested_source: Arc::default(),
+            windows: Arc::default(),
             capture_status: Arc::new(std::sync::atomic::AtomicU16::new(
                 CaptureStatus::Live.code(),
             )),
@@ -996,12 +1002,59 @@ impl VncServer {
         }
     }
 
-    /// Take the latest display a viewer asked for: 0 for all displays, or a
-    /// display number from 1 to [`MAX_SERVED_DISPLAYS`]. Numbers may exceed
-    /// the attached count when a display was unplugged meanwhile.
-    pub fn take_display_request(&self) -> Option<u8> {
-        let request = self.requested_display.swap(0, Ordering::AcqRel);
-        (request & DISPLAY_REQUEST_PENDING != 0).then_some(request as u8)
+    /// Take the latest display or app window a viewer asked for.
+    pub fn take_source_request(&self) -> Option<SourceRequest> {
+        self.requested_source.lock().ok()?.take()
+    }
+
+    /// Offer the host's app windows to viewers that logged in with a
+    /// password, or publish what is served now: a window, or `None` for a
+    /// display. Viewers that advertised the capability are told promptly.
+    pub fn set_serve_window(&self, served: Option<ServedWindow>) {
+        if self.windows.set_served(served) {
+            self.wake_sessions();
+        }
+    }
+
+    /// Whether a viewer asked for the window list since the last call. The
+    /// host answers with [`VncServer::set_window_list`].
+    pub fn take_window_list_request(&self) -> bool {
+        self.windows.take_list_request()
+    }
+
+    /// Send the host's app windows, frontmost first, to the viewers waiting
+    /// for them. At most [`MAX_HOST_WINDOWS`] are sent, with long names cut.
+    pub fn set_window_list(&self, windows: &[HostWindow]) {
+        self.windows.set_list(windows);
+        self.wake_sessions();
+    }
+
+    /// Offer pictures of the host's app windows to the viewers its windows
+    /// are offered to. The host answers each request with
+    /// [`VncServer::set_window_preview`].
+    pub fn offer_window_previews(&self) {
+        self.windows.offer_pictures();
+        self.wake_sessions();
+    }
+
+    /// The windows viewers asked for pictures of since the last call,
+    /// oldest first, at most [`MAX_HOST_WINDOWS`].
+    pub fn take_window_preview_requests(&self) -> Vec<u32> {
+        self.windows.take_picture_requests()
+    }
+
+    /// Send a picture of window `id` to the viewers waiting for one: a JPEG
+    /// of the given size, at most [`MAX_WINDOW_PREVIEW_WIDTH`] by
+    /// [`MAX_WINDOW_PREVIEW_HEIGHT`] and [`MAX_WINDOW_PREVIEW_BYTES`] long,
+    /// or `None` when the host has no picture of the window.
+    pub fn set_window_preview(
+        &self,
+        id: u32,
+        picture: Option<((u16, u16), &[u8])>,
+    ) -> io::Result<()> {
+        self.windows.set_picture(id, picture)?;
+        self.wake_sessions();
+        Ok(())
     }
 
     /// Replace the current desktop image. When the dimensions change, clients
@@ -1128,7 +1181,9 @@ impl VncServer {
             serve_scale: Arc::clone(&self.serve_scale),
             requested_serve_scale: Arc::clone(&self.requested_serve_scale),
             serve_display: Arc::clone(&self.serve_display),
-            requested_display: Arc::clone(&self.requested_display),
+            requested_source: Arc::clone(&self.requested_source),
+            windows: Arc::clone(&self.windows),
+            authenticated: listener.password.is_some(),
             capture_status: Arc::clone(&self.capture_status),
             input_status: Arc::clone(&self.input_status),
             clipboard: Arc::clone(&self.clipboard),
@@ -1300,9 +1355,11 @@ struct SessionShared {
     /// The served display and attached count as `served << 8 | count`;
     /// zero while the host does not offer display switching.
     serve_display: Arc<std::sync::atomic::AtomicU16>,
-    /// [`DISPLAY_REQUEST_PENDING`] with the requested display in the low
-    /// byte, or zero when no request is waiting.
-    requested_display: Arc<std::sync::atomic::AtomicU16>,
+    /// What viewers last asked the host to serve, until it is taken.
+    requested_source: Arc<Mutex<Option<SourceRequest>>>,
+    windows: Arc<WindowOffer>,
+    /// The client must log in with a password, so it may see app windows.
+    authenticated: bool,
     /// The [`CaptureStatus`] code viewers are told.
     capture_status: Arc<std::sync::atomic::AtomicU16>,
     /// The [`InputStatus`] code viewers are told.
@@ -1310,6 +1367,18 @@ struct SessionShared {
     clipboard: Arc<Mutex<ServerClipboard>>,
     /// See [`ServerConfig::thread_setup`].
     thread_setup: Option<fn()>,
+}
+
+impl SessionShared {
+    /// Ask the host to serve something else. Viewers share one choice, so
+    /// a newer request replaces one the host has not taken yet.
+    fn request_source(&self, request: SourceRequest) -> io::Result<()> {
+        *self
+            .requested_source
+            .lock()
+            .map_err(|_| invalid("source request lock is poisoned"))? = Some(request);
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1682,6 +1751,8 @@ struct ClientEncodings {
     desktop_size: bool,
     serve_scale: bool,
     serve_display: bool,
+    serve_window: bool,
+    window_preview: bool,
     capture_status: bool,
     input_status: bool,
     fence: bool,
@@ -1708,6 +1779,8 @@ impl ClientEncodings {
                 DESKTOP_SIZE_ENCODING => result.desktop_size = true,
                 SERVE_SCALE_ENCODING => result.serve_scale = true,
                 SERVE_DISPLAY_ENCODING => result.serve_display = true,
+                SERVE_WINDOW_ENCODING => result.serve_window = true,
+                WINDOW_PREVIEW_ENCODING => result.window_preview = true,
                 CAPTURE_STATUS_ENCODING => result.capture_status = true,
                 INPUT_STATUS_ENCODING => result.input_status = true,
                 FENCE_ENCODING => result.fence = true,
@@ -1947,6 +2020,12 @@ fn write_client_updates(
     let mut pointer_mode: Option<bool> = None;
     let mut announced_scale = 0;
     let mut announced_displays = 0;
+    let mut announced_window = None;
+    let mut announced_pictures = false;
+    // Set while the client waits for a window list newer than this revision.
+    let mut awaited_list: Option<u64> = None;
+    // Windows the client waits for pictures of, each newer than a revision.
+    let mut awaited_pictures: Vec<(u32, u64)> = Vec::new();
     // Viewers assume a live picture until told otherwise.
     let mut announced_status = CaptureStatus::Live.code();
     // And that the host accepts their input.
@@ -1979,6 +2058,7 @@ fn write_client_updates(
                 y: 0,
                 width: u16::from(scale),
                 height: 0,
+                body: None,
             });
             announced_scale = scale;
         }
@@ -1991,8 +2071,73 @@ fn write_client_updates(
                 y: displays & 0xff,
                 width: 0,
                 height: 0,
+                body: None,
             });
             announced_displays = displays;
+        }
+        if encodings.serve_window && session.authenticated {
+            let served = session.windows.served();
+            if served != announced_window
+                && let Some(window) = served
+            {
+                let (state, id) = window_status_fields(window);
+                pseudo.retain(|rect| (rect.encoding, rect.y) != (SERVE_WINDOW_ENCODING, 0));
+                pseudo.push(PseudoRect {
+                    encoding: SERVE_WINDOW_ENCODING,
+                    x: state,
+                    y: 0,
+                    width: (id >> 16) as u16,
+                    height: id as u16,
+                    body: None,
+                });
+                announced_window = served;
+            }
+            if let Some(list) =
+                awaited_list.and_then(|revision| session.windows.list_after(revision))
+            {
+                pseudo.push(PseudoRect {
+                    encoding: SERVE_WINDOW_ENCODING,
+                    x: 0,
+                    y: WINDOW_LIST_KIND,
+                    width: list.count,
+                    height: 0,
+                    body: Some(list.body),
+                });
+                awaited_list = None;
+            }
+            if encodings.window_preview
+                && announced_window.is_some()
+                && !announced_pictures
+                && session.windows.pictures_offered()
+            {
+                pseudo.push(PseudoRect {
+                    encoding: WINDOW_PREVIEW_ENCODING,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    body: None,
+                });
+                announced_pictures = true;
+            }
+            awaited_pictures.retain(|&(id, revision)| {
+                let Some(picture) = session.windows.picture_after(id, revision) else {
+                    return true;
+                };
+                pseudo.retain(|rect| {
+                    (rect.encoding, rect.x, rect.y)
+                        != (WINDOW_PREVIEW_ENCODING, (id >> 16) as u16, id as u16)
+                });
+                pseudo.push(PseudoRect {
+                    encoding: WINDOW_PREVIEW_ENCODING,
+                    x: (picture.id >> 16) as u16,
+                    y: picture.id as u16,
+                    width: picture.width,
+                    height: picture.height,
+                    body: Some(picture.body),
+                });
+                false
+            });
         }
         let status = session.capture_status.load(Ordering::Acquire);
         if encodings.capture_status && status != announced_status {
@@ -2003,6 +2148,7 @@ fn write_client_updates(
                 y: 0,
                 width: 0,
                 height: 0,
+                body: None,
             });
             announced_status = status;
         }
@@ -2015,6 +2161,7 @@ fn write_client_updates(
                 y: 0,
                 width: 0,
                 height: 0,
+                body: None,
             });
             announced_input = input_status;
         }
@@ -2030,6 +2177,7 @@ fn write_client_updates(
                     y: 0,
                     width,
                     height,
+                    body: None,
                 });
                 pointer_mode = Some(relative);
             }
@@ -2156,6 +2304,7 @@ fn write_client_updates(
                         y: 0,
                         width: 0,
                         height: 0,
+                        body: None,
                     });
                 }
                 // Announce the pointer mode again: a client that set its
@@ -2163,6 +2312,8 @@ fn write_client_updates(
                 pointer_mode = None;
                 announced_scale = 0;
                 announced_displays = 0;
+                announced_window = None;
+                announced_pictures = false;
                 if !advertised.pointer_motion_change {
                     announced_relative.store(false, Ordering::Release);
                 }
@@ -2223,10 +2374,40 @@ fn write_client_updates(
                         {
                             return Err(invalid("invalid display request"));
                         }
-                        session.requested_display.store(
-                            DISPLAY_REQUEST_PENDING | u16::from(value[0]),
-                            Ordering::Release,
-                        );
+                        session.request_source(SourceRequest::Display(value[0]))?;
+                    }
+                    if let Some(value) = payload.strip_prefix(SERVE_WINDOW_FENCE) {
+                        let request = parse_window_request(value)
+                            .filter(|_| {
+                                encodings.serve_window
+                                    && encodings.desktop_size
+                                    && session.authenticated
+                                    && session.windows.served().is_some()
+                            })
+                            .ok_or_else(|| invalid("invalid window request"))?;
+                        match request {
+                            WindowRequest::List => {
+                                awaited_list = Some(session.windows.request_list());
+                            }
+                            // Pictures are offered on their own: older
+                            // hosts do not know this request.
+                            WindowRequest::Preview(id) => {
+                                if !encodings.window_preview || !session.windows.pictures_offered()
+                                {
+                                    return Err(invalid("invalid window picture request"));
+                                }
+                                // The newest request for a window counts.
+                                awaited_pictures.retain(|(waiting, _)| *waiting != id);
+                                if awaited_pictures.len() >= MAX_HOST_WINDOWS {
+                                    awaited_pictures.remove(0);
+                                }
+                                awaited_pictures.push((id, session.windows.request_picture(id)));
+                            }
+                            // The window may have closed since it was listed.
+                            WindowRequest::Serve(id) => {
+                                session.request_source(SourceRequest::Window(id))?;
+                            }
+                        }
                     }
                     // Messages are handled in order, which satisfies every
                     // supported flag.
@@ -2311,19 +2492,22 @@ fn write_desktop_size(stream: &mut (impl Read + Write), width: u16, height: u16)
             y: 0,
             width,
             height,
+            body: None,
         }],
         &AtomicBool::new(false),
     )
 }
 
 /// A rectangle that carries a pseudo-encoding instead of pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PseudoRect {
     encoding: i32,
     x: u16,
     y: u16,
     width: u16,
     height: u16,
+    /// What follows the header; only window lists and pictures have one.
+    body: Option<Arc<[u8]>>,
 }
 
 impl PseudoRect {
@@ -2343,6 +2527,7 @@ fn update_header(output: &mut Vec<u8>, pseudo: &[PseudoRect], count: usize) -> i
     output.extend_from_slice(&total.to_be_bytes());
     for rect in pseudo {
         rect.header(output);
+        output.extend_from_slice(rect.body.as_deref().unwrap_or_default());
     }
     Ok(())
 }
@@ -3121,6 +3306,13 @@ pub fn read_update_with_encoding(
 enum ServerControl<'a> {
     ServeScale(u8),
     ServeDisplay(ServedDisplays),
+    ServeWindow(Option<ServedWindow>),
+    WindowList(Vec<HostWindow>),
+    WindowPreviewOffer,
+    WindowPreview {
+        id: u32,
+        preview: WindowPreview,
+    },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
     /// The server supports continuous updates, or stopped sending them.
@@ -3189,6 +3381,12 @@ fn read_update_inner(
             ServerMessage::ServeScale(percent) => control(ServerControl::ServeScale(percent))?,
             ServerMessage::ServeDisplay(displays) => {
                 control(ServerControl::ServeDisplay(displays))?
+            }
+            ServerMessage::ServeWindow(served) => control(ServerControl::ServeWindow(served))?,
+            ServerMessage::WindowList(windows) => control(ServerControl::WindowList(windows))?,
+            ServerMessage::WindowPreviewOffer => control(ServerControl::WindowPreviewOffer)?,
+            ServerMessage::WindowPreview { id, preview } => {
+                control(ServerControl::WindowPreview { id, preview })?
             }
             ServerMessage::CaptureStatus(status) => control(ServerControl::CaptureStatus(status))?,
             ServerMessage::InputStatus(status) => control(ServerControl::InputStatus(status))?,
@@ -3340,6 +3538,67 @@ impl InputWriter {
     pub fn request_serve_display(&self, display: u8) -> io::Result<()> {
         self.state()?
             .write(|input, out| input.request_serve_display(display, out))
+    }
+
+    /// Whether the host offers its app windows to this viewer.
+    pub fn offers_windows(&self) -> bool {
+        self.state().is_ok_and(|state| state.input.offers_windows())
+    }
+
+    /// The app window the host serves, or `None` while it serves a display.
+    pub fn serve_window(&self) -> Option<ServedWindow> {
+        self.state()
+            .ok()
+            .and_then(|state| state.input.serve_window())
+    }
+
+    /// The host's app windows, frontmost first, as last listed.
+    pub fn host_windows(&self) -> Arc<[HostWindow]> {
+        self.state()
+            .map(|state| state.input.host_windows())
+            .unwrap_or_default()
+    }
+
+    /// Ask the host to list its app windows.
+    pub fn request_window_list(&self) -> io::Result<()> {
+        self.state()?
+            .write(|input, out| input.request_window(WindowRequest::List, out))
+    }
+
+    /// Ask the host to serve only the app window with this number from its
+    /// list. The choice is shared by every viewer, and lasts until one asks
+    /// for another window or a display.
+    pub fn request_serve_window(&self, id: u32) -> io::Result<()> {
+        self.state()?
+            .write(|input, out| input.request_window(WindowRequest::Serve(id), out))
+    }
+
+    /// Whether the host sends pictures of its app windows to this viewer.
+    pub fn offers_window_previews(&self) -> bool {
+        self.state()
+            .is_ok_and(|state| state.input.offers_window_previews())
+    }
+
+    /// The pictures of the host's windows received so far, by window
+    /// number, oldest first.
+    pub fn window_previews(&self) -> Vec<(u32, Arc<WindowPreview>)> {
+        self.state()
+            .map(|state| state.input.window_previews())
+            .unwrap_or_default()
+    }
+
+    /// Changes whenever a picture arrives or pictures are offered.
+    pub fn window_previews_revision(&self) -> u64 {
+        self.state()
+            .map(|state| state.input.window_previews_revision())
+            .unwrap_or_default()
+    }
+
+    /// Ask the host for a picture of the app window with this number. It
+    /// may be empty, when the host has none.
+    pub fn request_window_preview(&self, id: u32) -> io::Result<()> {
+        self.state()?
+            .write(|input, out| input.request_window(WindowRequest::Preview(id), out))
     }
 
     pub fn key(&self, keysym: u32, down: bool) -> io::Result<()> {
@@ -3640,6 +3899,22 @@ impl Session {
                     writer.state()?.input.set_serve_display(displays);
                     Ok(())
                 }
+                ServerControl::ServeWindow(served) => {
+                    writer.state()?.input.set_serve_window(served);
+                    Ok(())
+                }
+                ServerControl::WindowList(windows) => {
+                    writer.state()?.input.set_host_windows(windows);
+                    Ok(())
+                }
+                ServerControl::WindowPreviewOffer => {
+                    writer.state()?.input.set_window_previews_offered();
+                    Ok(())
+                }
+                ServerControl::WindowPreview { id, preview } => {
+                    writer.state()?.input.set_window_preview(id, preview);
+                    Ok(())
+                }
                 ServerControl::CaptureStatus(status) => {
                     writer.state()?.input.set_capture_status(status);
                     Ok(())
@@ -3788,7 +4063,9 @@ mod tests {
             serve_scale: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             requested_serve_scale: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             serve_display: Arc::new(std::sync::atomic::AtomicU16::new(0)),
-            requested_display: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            requested_source: Arc::default(),
+            windows: Arc::default(),
+            authenticated: true,
             capture_status: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             input_status: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             clipboard: Arc::new(Mutex::new(ServerClipboard::default())),
@@ -4433,6 +4710,15 @@ mod tests {
 
     /// Complete an RFB 3.8 None-security handshake and advertise `encodings`.
     fn raw_client(address: std::net::SocketAddr, encodings: &[i32]) -> (TcpStream, u16, u16) {
+        raw_client_with(address, None, encodings)
+    }
+
+    /// Like [`raw_client`], logging in when there is a `password`.
+    fn raw_client_with(
+        address: std::net::SocketAddr,
+        password: Option<&str>,
+        encodings: &[i32],
+    ) -> (TcpStream, u16, u16) {
         let mut client = TcpStream::connect(address).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -4442,7 +4728,16 @@ mod tests {
         client.write_all(&banner).unwrap();
         let mut security = [0; 2];
         client.read_exact(&mut security).unwrap();
-        client.write_all(&[1]).unwrap();
+        client
+            .write_all(&[if password.is_some() { 2 } else { 1 }])
+            .unwrap();
+        if let Some(password) = password {
+            let mut challenge = [0; 16];
+            client.read_exact(&mut challenge).unwrap();
+            client
+                .write_all(&vnc_response(&challenge, password))
+                .unwrap();
+        }
         let mut security_result = [0; 4];
         client.read_exact(&mut security_result).unwrap();
         client.write_all(&[1]).unwrap();
@@ -4783,7 +5078,7 @@ mod tests {
                     .request_serve_display(MAX_SERVED_DISPLAYS + 1)
                     .is_err()
             );
-            assert_eq!(server.take_display_request(), None);
+            assert_eq!(server.take_source_request(), None);
             // All displays (0), and a number past the attached count, which a
             // viewer may send right after a display is unplugged.
             for display in [0, 2, 5] {
@@ -4792,10 +5087,10 @@ mod tests {
                 while taken.is_none() {
                     assert!(Instant::now() < deadline);
                     std::thread::sleep(Duration::from_millis(1));
-                    taken = server.take_display_request();
+                    taken = server.take_source_request();
                 }
-                assert_eq!(taken, Some(display));
-                assert_eq!(server.take_display_request(), None);
+                assert_eq!(taken, Some(SourceRequest::Display(display)));
+                assert_eq!(server.take_source_request(), None);
             }
             // The host publishes what it serves; the viewer follows.
             let mut wide = Framebuffer::new(8, 2).unwrap();
@@ -4847,7 +5142,7 @@ mod tests {
                 .write_all(&fence_message(FENCE_REQUEST, &payload))
                 .unwrap();
             assert!(!matches!(client.read(&mut [0]), Ok(1)));
-            assert_eq!(server.take_display_request(), None);
+            assert_eq!(server.take_source_request(), None);
             server.stop();
         }
         // A host that never offered switching rejects requests too.
@@ -4860,7 +5155,344 @@ mod tests {
             .write_all(&fence_message(FENCE_REQUEST, &payload))
             .unwrap();
         assert!(!matches!(client.read(&mut [0]), Ok(1)));
-        assert_eq!(server.take_display_request(), None);
+        assert_eq!(server.take_source_request(), None);
+        server.stop();
+    }
+
+    const WINDOWS_PASSWORD: &str = "window";
+
+    /// A server whose viewers log in with [`WINDOWS_PASSWORD`].
+    fn start_password_server() -> (Arc<VncServer>, std::net::SocketAddr) {
+        let server = Arc::new(
+            VncServer::bind(
+                "127.0.0.1:0",
+                Framebuffer::new(4, 2).unwrap(),
+                ServerConfig {
+                    password: Some(WINDOWS_PASSWORD.into()),
+                    ..ServerConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        let address = server.local_addr().unwrap();
+        let runner = Arc::clone(&server);
+        std::thread::spawn(move || runner.run());
+        (server, address)
+    }
+
+    fn host_window(id: u32, title: &str) -> HostWindow {
+        HostWindow {
+            id,
+            app: "app".into(),
+            title: title.into(),
+            minimized: false,
+            capture_failed: false,
+        }
+    }
+
+    #[test]
+    fn session_lists_host_windows_on_request_and_follows_the_served_one() {
+        for push in [false, true] {
+            let (server, address) = start_password_server();
+            let mut session =
+                Session::connect_with_encoding(&address.to_string(), false, Encoding::Raw, || {
+                    Ok(WINDOWS_PASSWORD.into())
+                })
+                .unwrap();
+            session.set_continuous_updates(push);
+            let writer = session.writer();
+            writer.request_update(false, 4, 2).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut read_until = |what: &str, done: &dyn Fn() -> bool| {
+                while !done() {
+                    assert!(Instant::now() < deadline, "{what}");
+                    session
+                        .read_update_pipelined(&mut Vec::new(), |_, _, _, _, _| Ok(()))
+                        .unwrap();
+                }
+            };
+            let host_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+                while !done() {
+                    assert!(Instant::now() < deadline, "{what}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            // Nothing is offered until the host enables it.
+            assert!(!writer.offers_windows());
+            assert!(writer.request_window_list().is_err());
+            assert!(writer.request_serve_window(1).is_err());
+            server.set_serve_window(None);
+            read_until("no offer", &|| writer.offers_windows());
+            assert_eq!(writer.serve_window(), None);
+            assert!(writer.host_windows().is_empty());
+
+            // A list the viewer did not ask for is not sent to it.
+            server.set_window_list(&[host_window(1, "private")]);
+            let status = |state| Some(ServedWindow { id: 5, state });
+            server.set_serve_window(status(WindowState::Live));
+            read_until("no status", &|| writer.serve_window().is_some());
+            assert!(writer.host_windows().is_empty());
+
+            assert!(!server.take_window_list_request());
+            writer.request_window_list().unwrap();
+            host_until("no list request", &mut || server.take_window_list_request());
+            assert!(!server.take_window_list_request());
+            let windows = [host_window(5, "one"), host_window(6, "two")];
+            server.set_window_list(&windows);
+            read_until("no list", &|| !writer.host_windows().is_empty());
+            assert_eq!(*writer.host_windows(), windows);
+
+            // One list per request.
+            server.set_window_list(&[host_window(7, "later")]);
+            for state in [WindowState::Hidden, WindowState::Closed, WindowState::Live] {
+                server.set_serve_window(status(state));
+                read_until("no new state", &|| writer.serve_window() == status(state));
+            }
+            assert_eq!(*writer.host_windows(), windows);
+            server.set_serve_window(None);
+            read_until("no display", &|| writer.serve_window().is_none());
+
+            // Displays and windows share one choice: the last request wins.
+            server.set_serve_display(ServedDisplays {
+                served: 1,
+                count: 1,
+            });
+            read_until("no displays", &|| writer.serve_display().is_some());
+            assert!(writer.request_serve_window(0).is_err());
+            let mut taken = None;
+            for (request, expected) in [
+                (Some(6), SourceRequest::Window(6)),
+                (None, SourceRequest::Display(1)),
+            ] {
+                match request {
+                    Some(id) => writer.request_serve_window(id).unwrap(),
+                    None => writer.request_serve_display(1).unwrap(),
+                }
+                host_until("no source request", &mut || {
+                    taken = server.take_source_request();
+                    taken.is_some()
+                });
+                assert_eq!(taken, Some(expected));
+            }
+            writer.request_serve_display(1).unwrap();
+            writer.request_serve_window(6).unwrap();
+            writer.request_window_list().unwrap();
+            // The list request follows them on the same connection.
+            host_until("no list request", &mut || server.take_window_list_request());
+            assert_eq!(server.take_source_request(), Some(SourceRequest::Window(6)));
+            assert_eq!(server.take_source_request(), None);
+            writer.shutdown().unwrap();
+            server.stop();
+        }
+    }
+
+    #[test]
+    fn viewers_get_the_window_pictures_they_ask_for() {
+        let (server, address) = start_password_server();
+        let mut session =
+            Session::connect_with_encoding(&address.to_string(), false, Encoding::Raw, || {
+                Ok(WINDOWS_PASSWORD.into())
+            })
+            .unwrap();
+        session.set_continuous_updates(true);
+        let writer = session.writer();
+        writer.request_update(false, 4, 2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut read_until = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                session
+                    .read_update_pipelined(&mut Vec::new(), |_, _, _, _, _| Ok(()))
+                    .unwrap();
+            }
+        };
+        let host_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Pictures follow the offer of the windows themselves.
+        server.offer_window_previews();
+        server.set_serve_window(None);
+        read_until("no offer", &|| writer.offers_window_previews());
+        assert!(writer.request_window_preview(0).is_err());
+
+        // A picture from before the request is not sent.
+        let jpeg = {
+            let mut jpeg = Vec::new();
+            jpeg_encoder::Encoder::new(&mut jpeg, 90)
+                .encode(&[10, 200, 30].repeat(6), 3, 2, jpeg_encoder::ColorType::Rgb)
+                .unwrap();
+            jpeg
+        };
+        server.set_window_preview(4, Some(((3, 2), &jpeg))).unwrap();
+        writer.request_window_preview(4).unwrap();
+        writer.request_window_preview(5).unwrap();
+        let mut requests = Vec::new();
+        host_until("no picture requests", &mut || {
+            requests.extend(server.take_window_preview_requests());
+            requests.len() == 2
+        });
+        assert_eq!(requests, [4, 5]);
+        server.set_window_preview(5, None).unwrap();
+        read_until("no empty picture", &|| !writer.window_previews().is_empty());
+        let previews = writer.window_previews();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].0, 5);
+        assert!(previews[0].1.is_empty());
+        server.set_window_preview(4, Some(((3, 2), &jpeg))).unwrap();
+        read_until("no picture", &|| writer.window_previews().len() == 2);
+        let (id, preview) = writer.window_previews().pop().unwrap();
+        assert_eq!((id, preview.width, preview.height), (4, 3, 2));
+        assert_eq!(preview.pixels.len(), 6);
+        // Each request is answered once.
+        assert!(server.take_window_preview_requests().is_empty());
+        writer.shutdown().unwrap();
+        server.stop();
+    }
+
+    #[test]
+    fn window_picture_requests_need_their_own_offer_and_encoding() {
+        let windows = [0, DESKTOP_SIZE_ENCODING, SERVE_WINDOW_ENCODING];
+        let pictures = [
+            0,
+            DESKTOP_SIZE_ENCODING,
+            SERVE_WINDOW_ENCODING,
+            WINDOW_PREVIEW_ENCODING,
+        ];
+        let request = [2, 0, 0, 0, 1].as_slice();
+        for (offered, encodings, request) in [
+            (false, pictures.as_slice(), request),
+            (true, &windows, request),
+            (true, &pictures, &[2, 0, 0, 0, 0]),
+            (true, &pictures, &[2, 0, 0, 1]),
+        ] {
+            let (server, address) = start_password_server();
+            server.set_serve_window(None);
+            if offered {
+                server.offer_window_previews();
+            }
+            let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), encodings);
+            let payload = [SERVE_WINDOW_FENCE, request].concat();
+            client
+                .write_all(&fence_message(FENCE_REQUEST, &payload))
+                .unwrap();
+            assert!(
+                !matches!(client.read(&mut [0]), Ok(1)),
+                "{offered} {encodings:?} {request:?}"
+            );
+            assert!(server.take_window_preview_requests().is_empty());
+            server.stop();
+        }
+        let (server, address) = start_password_server();
+        server.set_serve_window(None);
+        server.offer_window_previews();
+        let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), &pictures);
+        let payload = [SERVE_WINDOW_FENCE, request].concat();
+        client
+            .write_all(&fence_message(FENCE_REQUEST, &payload))
+            .unwrap();
+        assert!(matches!(client.read(&mut [0]), Ok(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.take_window_preview_requests() != [1] {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn viewers_without_a_password_login_never_see_host_windows() {
+        let (server, address) = start_insecure_server(Framebuffer::new(4, 2).unwrap());
+        server.set_serve_window(Some(ServedWindow {
+            id: 1,
+            state: WindowState::Live,
+        }));
+        server.set_window_list(&[host_window(1, "private")]);
+        let mut session = Session::connect_with_encoding(
+            &address.to_string(),
+            true,
+            Encoding::Raw,
+            || unreachable!(),
+        )
+        .unwrap();
+        let writer = session.writer();
+        writer.request_update(false, 4, 2).unwrap();
+        // The display announcement that follows the window's arrives alone.
+        server.set_serve_display(ServedDisplays {
+            served: 1,
+            count: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.serve_display().is_none() {
+            assert!(Instant::now() < deadline);
+            session
+                .read_update_pipelined(&mut Vec::new(), |_, _, _, _, _| Ok(()))
+                .unwrap();
+        }
+        assert!(!writer.offers_windows());
+        assert!(writer.request_window_list().is_err());
+        writer.shutdown().unwrap();
+
+        // A client that asks anyway is disconnected.
+        for request in [vec![0], vec![1, 0, 0, 0, 1]] {
+            let (mut client, _, _) =
+                raw_client(address, &[0, DESKTOP_SIZE_ENCODING, SERVE_WINDOW_ENCODING]);
+            let payload = [SERVE_WINDOW_FENCE, &request].concat();
+            client
+                .write_all(&fence_message(FENCE_REQUEST, &payload))
+                .unwrap();
+            assert!(!matches!(client.read(&mut [0]), Ok(1)));
+            assert!(!server.take_window_list_request());
+            assert_eq!(server.take_source_request(), None);
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn window_requests_require_negotiation_and_valid_payloads() {
+        let negotiated = [0, DESKTOP_SIZE_ENCODING, SERVE_WINDOW_ENCODING];
+        let list = [0].as_slice();
+        for (offered, encodings, request) in [
+            (true, [0, DESKTOP_SIZE_ENCODING].as_slice(), list),
+            (true, &[0, SERVE_WINDOW_ENCODING], list),
+            (false, &negotiated, list),
+            (true, &negotiated, &[]),
+            (true, &negotiated, &[0, 0]),
+            (true, &negotiated, &[1]),
+            (true, &negotiated, &[1, 0, 0, 1]),
+            (true, &negotiated, &[1, 0, 0, 0, 0]),
+            (true, &negotiated, &[1, 0, 0, 0, 1, 0]),
+            (true, &negotiated, &[2]),
+        ] {
+            let (server, address) = start_password_server();
+            if offered {
+                server.set_serve_window(None);
+            }
+            let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), encodings);
+            let payload = [SERVE_WINDOW_FENCE, request].concat();
+            client
+                .write_all(&fence_message(FENCE_REQUEST, &payload))
+                .unwrap();
+            assert!(
+                !matches!(client.read(&mut [0]), Ok(1)),
+                "{offered} {encodings:?} {request:?}"
+            );
+            assert!(!server.take_window_list_request());
+            assert_eq!(server.take_source_request(), None);
+            server.stop();
+        }
+        // The same client with a valid request is answered.
+        let (server, address) = start_password_server();
+        server.set_serve_window(None);
+        let (mut client, _, _) = raw_client_with(address, Some(WINDOWS_PASSWORD), &negotiated);
+        let payload = [SERVE_WINDOW_FENCE, list].concat();
+        client
+            .write_all(&fence_message(FENCE_REQUEST, &payload))
+            .unwrap();
+        assert!(matches!(client.read(&mut [0]), Ok(1)));
+        assert!(server.take_window_list_request());
         server.stop();
     }
 
@@ -6383,6 +7015,8 @@ mod tests {
                 DESKTOP_SIZE_ENCODING,
                 SERVE_SCALE_ENCODING,
                 SERVE_DISPLAY_ENCODING,
+                SERVE_WINDOW_ENCODING,
+                WINDOW_PREVIEW_ENCODING,
                 CAPTURE_STATUS_ENCODING,
                 INPUT_STATUS_ENCODING,
                 POINTER_MOTION_CHANGE_ENCODING,

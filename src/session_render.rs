@@ -2,6 +2,7 @@
 use crate::ui::{self, Canvas, Config, Quality, ViewerSecurity, WindowMode};
 use crate::view_zoom::ViewZoom;
 use crate::window::{Draw, Presenter, Waker};
+use crate::window_picker::WindowPicker;
 use crate::{Overlay, RETRY_INTERVAL, clip, placement};
 use std::error::Error;
 use std::io;
@@ -31,6 +32,7 @@ pub struct RenderOptions {
     pub occluded: bool,
     pub serve_scale: Option<u8>,
     pub serve_display: Option<ServedDisplays>,
+    pub windows: WindowPicker,
     pub viewport: (u32, u32),
     pub scale: f64,
     pub zoom: ViewZoom,
@@ -56,6 +58,7 @@ impl RenderOptions {
             occluded: false,
             serve_scale: None,
             serve_display: None,
+            windows: WindowPicker::default(),
             viewport: (size.width, size.height),
             scale,
             zoom: ViewZoom::default(),
@@ -310,28 +313,42 @@ fn render_loop(
             size: logical,
             layer: presenter.layer(logical.0 as u32, logical.1 as u32),
         });
-        let area = if options.open {
-            Some(ui::SETTINGS_PANEL)
+        let (area, apps_area) = if options.open {
+            (Some(options.windows.panel()), None)
         } else if options.locked {
-            None
+            (None, None)
         } else {
-            Some(ui::open_settings_box(options.ui_scale))
-        }
-        .and_then(|area| clip(area, logical));
+            let (apps, settings) = ui::session_buttons(options.ui_scale, options.windows.offered());
+            (Some(settings), apps)
+        };
+        let area = area.and_then(|area| clip(area, logical));
+        let apps_area = apps_area.and_then(|area| clip(area, logical));
+        let notice = options.windows.notice();
+        let notice_area = notice.and_then(|notice| clip(notice.area(logical), logical));
+        let overlay_areas = [notice_area, area, apps_area];
         // The overlay is small; do not upload it on every incoming game frame.
-        if redraw && let Some(area) = area {
-            let config = options.config();
-            ui::overlay(
-                &mut Canvas::new(&mut overlay.pixels, logical.0, logical.1),
-                &config,
-                options.open,
-                options.serve_scale,
-                options.serve_display,
-                security,
-            );
-            overlay
-                .layer
-                .upload(&overlay.pixels, logical.0, area.x, area.y, area.w, area.h);
+        if redraw {
+            let mut canvas = Canvas::new(&mut overlay.pixels, logical.0, logical.1);
+            if let Some(notice) = notice {
+                notice.draw(&mut canvas, logical);
+            }
+            // The panel covers the notice where they meet.
+            if area.is_some() {
+                ui::overlay(
+                    &mut canvas,
+                    &options.config(),
+                    options.open,
+                    options.serve_scale,
+                    options.serve_display,
+                    &options.windows,
+                    security,
+                );
+            }
+            for area in overlay_areas.into_iter().flatten() {
+                overlay
+                    .layer
+                    .upload(&overlay.pixels, logical.0, area.x, area.y, area.w, area.h);
+            }
         }
         let physical = |x: usize, y: usize, width: usize, height: usize| {
             [
@@ -341,7 +358,7 @@ fn render_loop(
                 height as f64 * scale,
             ]
         };
-        let mut draws = Vec::with_capacity(2);
+        let mut draws = Vec::with_capacity(1 + overlay_areas.len());
         if let Some((target, source)) = options.zoom.draw(options.window_mode, remote, logical) {
             let [x, y, width, height] = target;
             draws.push(Draw {
@@ -365,7 +382,7 @@ fn render_loop(
                 smooth: options.quality == Quality::Smooth,
             });
         }
-        if let Some(area) = area {
+        for area in overlay_areas.into_iter().flatten() {
             draws.push(Draw {
                 layer: &overlay.layer,
                 target: physical(area.x, area.y, area.w, area.h),

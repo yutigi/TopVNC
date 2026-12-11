@@ -1321,7 +1321,7 @@ impl ClickTracker {
 }
 
 /// Button state to inject for one pointer event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointerTransition {
     /// Held buttons (`HELD_BUTTONS`) across all clients before the event.
     pub previous: u16,
@@ -2023,6 +2023,41 @@ impl DesktopImage {
         Some(target)
     }
 
+    /// Draw `surface`, a menu or other pop-up window with premultiplied
+    /// alpha, over the part of this image inside `clip`. Its top-left corner
+    /// is at `origin`, which may lie outside this image.
+    pub fn blend_from(&mut self, surface: &CaptureSurface<'_>, origin: (i32, i32), clip: Rect) {
+        let placed =
+            Rect::new(0, 0, surface.width as i32, surface.height as i32).offset(origin.0, origin.1);
+        let Some(target) = placed
+            .intersect(clip)
+            .and_then(|target| target.intersect(self.bounds()))
+        else {
+            return;
+        };
+        for y in target.top..target.bottom {
+            let start =
+                (y - origin.1) as usize * surface.row_pitch + (target.left - origin.0) as usize * 4;
+            let source = &surface.bytes[start..start + target.width() * 4];
+            let row = y as usize * self.width + target.left as usize;
+            for (pixel, bytes) in self.clean[row..row + target.width()]
+                .iter_mut()
+                .zip(source.as_chunks::<4>().0)
+            {
+                let [blue, green, red, alpha] = bytes.map(u32::from);
+                if alpha == 255 {
+                    *pixel = red << 16 | green << 8 | blue;
+                } else if alpha != 0 {
+                    let over = |color: u32, shift: u32| {
+                        let below = *pixel >> shift & 0xff;
+                        (color + (below * (255 - alpha) + 127) / 255).min(255) << shift
+                    };
+                    *pixel = over(red, 16) | over(green, 8) | over(blue, 0);
+                }
+            }
+        }
+    }
+
     pub fn set_cursor_position(&mut self, x: i32, y: i32, visible: bool) {
         if (x, y) != self.cursor_position || visible != self.cursor_visible {
             self.cursor_position = (x, y);
@@ -2542,6 +2577,61 @@ mod tests {
         assert!(validate_capture_dimensions(8192, 4097).is_err());
         assert!(validate_capture_dimensions(8193, 1).is_err());
         assert!(validate_capture_dimensions(0, 1).is_err());
+    }
+
+    #[test]
+    fn popups_are_blended_over_the_window_and_cut_off_at_its_edges() {
+        // A 3x2 pop-up: opaque, half transparent, and fully transparent
+        // columns, with padding after each row.
+        let row = [
+            [1, 2, 3, 255],
+            [0, 0, 100, 128],
+            [0, 0, 0, 0],
+            [9, 9, 9, 255],
+        ]
+        .concat();
+        let bytes = [row.clone(), row[..12].to_vec()].concat();
+        let popup = CaptureSurface {
+            bytes: &bytes,
+            row_pitch: 16,
+            width: 3,
+            height: 2,
+            rotation: Rotation::Identity,
+        };
+        let background = 0x0040_80c0;
+        let blended = 0x0084_4060;
+        let everything = Rect::new(-100, -100, 100, 100);
+        let drawn = |origin, clip| {
+            let mut image = DesktopImage::new(4, 3);
+            image.clean.fill(background);
+            image.blend_from(&popup, origin, clip);
+            image.clean
+        };
+        let b = background;
+        assert_eq!(
+            drawn((1, 1), everything),
+            [
+                [b, b, b, b],
+                [b, 0x0003_0201, blended, b],
+                [b, 0x0003_0201, blended, b],
+            ]
+            .concat()
+        );
+        // Beyond the top-left and the bottom-right corner.
+        assert_eq!(
+            drawn((-1, -1), everything),
+            [[blended, b, b, b], [b; 4], [b; 4]].concat()
+        );
+        assert_eq!(
+            drawn((3, 2), everything),
+            [[b; 4], [b; 4], [b, b, b, 0x0003_0201]].concat()
+        );
+        // Only inside the area being redrawn, and not at all outside.
+        assert_eq!(
+            drawn((1, 1), Rect::new(0, 0, 2, 2)),
+            [[b; 4], [b, 0x0003_0201, b, b], [b; 4]].concat()
+        );
+        assert_eq!(drawn((4, 0), everything), vec![b; 12]);
     }
 
     #[test]
@@ -3302,7 +3392,9 @@ mod tests {
         fn handle_request(&mut self) {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
-                if let Some(request) = self.server.take_display_request() {
+                if let Some(topvnc::SourceRequest::Display(request)) =
+                    self.server.take_source_request()
+                {
                     let attached = self.attached();
                     let change = self.follower.request(request, || Ok(attached));
                     return self.apply(change);

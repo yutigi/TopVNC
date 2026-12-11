@@ -5,16 +5,63 @@
 
 use crate::invalid;
 use crate::messages::{fence_message, key_event, pointer_event, set_encodings_message};
+use crate::protocol::MAX_HOST_WINDOWS;
 use crate::protocol::{
     FENCE_REQUEST, MAX_RELATIVE_DELTA, MAX_SERVED_DISPLAYS, POINTER_MOTION_CHANGE_ENCODING,
-    RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE, SERVE_SCALE_FENCE,
+    RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE, SERVE_SCALE_FENCE, SERVE_WINDOW_FENCE,
 };
-use crate::{CaptureStatus, InputStatus, ServedDisplays};
+use crate::{CaptureStatus, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview};
 use std::io;
+use std::sync::Arc;
 
 /// Keys tracked for [`InputState::release_all`]; more held at once are sent
 /// but not tracked.
 const MAX_HELD_KEYS: usize = 64;
+
+/// What a viewer asks about the host's app windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRequest {
+    /// Send the window list.
+    List,
+    /// Serve the window with this number instead of a display.
+    Serve(u32),
+    /// Send a picture of the window with this number, once the host has
+    /// offered pictures.
+    Preview(u32),
+}
+
+impl WindowRequest {
+    fn payload(self) -> Vec<u8> {
+        let mut payload = SERVE_WINDOW_FENCE.to_vec();
+        match self {
+            Self::List => payload.push(0),
+            Self::Serve(id) => {
+                payload.push(1);
+                payload.extend_from_slice(&id.to_be_bytes());
+            }
+            Self::Preview(id) => {
+                payload.push(2);
+                payload.extend_from_slice(&id.to_be_bytes());
+            }
+        }
+        payload
+    }
+}
+
+/// Read a window request from a Fence payload after its
+/// [`SERVE_WINDOW_FENCE`] prefix, or `None` when it is malformed.
+pub fn parse_window_request(value: &[u8]) -> Option<WindowRequest> {
+    match *value {
+        [0] => Some(WindowRequest::List),
+        [kind @ (1 | 2), a, b, c, d] => Some(u32::from_be_bytes([a, b, c, d]))
+            .filter(|id| *id != 0)
+            .map(match kind {
+                1 => WindowRequest::Serve,
+                _ => WindowRequest::Preview,
+            }),
+        _ => None,
+    }
+}
 
 pub struct InputState {
     /// The encodings advertised at the handshake.
@@ -27,6 +74,17 @@ pub struct InputState {
     extended_buttons: bool,
     serve_scale: Option<u8>,
     serve_display: Option<ServedDisplays>,
+    /// The app window served, or `None` inside while a display is; `None`
+    /// outside until the host offers its windows.
+    serve_window: Option<Option<ServedWindow>>,
+    /// The host's windows as last listed.
+    host_windows: Arc<[HostWindow]>,
+    /// The host offered pictures of its windows.
+    window_previews_offered: bool,
+    /// The pictures received, by window number, oldest first.
+    window_previews: Vec<(u32, Arc<WindowPreview>)>,
+    /// Counts the changes to the pictures and their offer.
+    window_previews_revision: u64,
     capture_status: CaptureStatus,
     input_status: InputStatus,
     /// The last absolute position sent.
@@ -45,6 +103,11 @@ impl InputState {
             extended_buttons: false,
             serve_scale: None,
             serve_display: None,
+            serve_window: None,
+            host_windows: Arc::default(),
+            window_previews_offered: false,
+            window_previews: Vec::new(),
+            window_previews_revision: 0,
             capture_status: CaptureStatus::Live,
             input_status: InputStatus::Accepted,
             position: (0, 0),
@@ -252,6 +315,82 @@ impl InputState {
         out.extend_from_slice(&fence_message(FENCE_REQUEST, &payload));
         Ok(())
     }
+
+    /// Whether the host offers its app windows.
+    pub fn offers_windows(&self) -> bool {
+        self.serve_window.is_some()
+    }
+
+    /// The app window the host serves, or `None` while it serves a display.
+    pub fn serve_window(&self) -> Option<ServedWindow> {
+        self.serve_window.flatten()
+    }
+
+    pub fn set_serve_window(&mut self, served: Option<ServedWindow>) {
+        self.serve_window = Some(served);
+    }
+
+    /// The host's app windows as last listed, frontmost first; empty until
+    /// the host answers a [`WindowRequest::List`].
+    pub fn host_windows(&self) -> Arc<[HostWindow]> {
+        Arc::clone(&self.host_windows)
+    }
+
+    pub fn set_host_windows(&mut self, windows: Vec<HostWindow>) {
+        if *self.host_windows != *windows {
+            self.host_windows = windows.into();
+        }
+    }
+
+    /// Whether the host sends pictures of its app windows on request.
+    pub fn offers_window_previews(&self) -> bool {
+        self.offers_windows() && self.window_previews_offered
+    }
+
+    pub fn set_window_previews_offered(&mut self) {
+        if !self.window_previews_offered {
+            self.window_previews_offered = true;
+            self.window_previews_revision += 1;
+        }
+    }
+
+    /// Changes whenever a picture arrives or pictures are offered, to tell
+    /// cheaply whether [`InputState::window_previews`] changed.
+    pub fn window_previews_revision(&self) -> u64 {
+        self.window_previews_revision
+    }
+
+    /// The pictures of the host's windows received so far, by window
+    /// number, oldest first. At most [`MAX_HOST_WINDOWS`] are kept.
+    pub fn window_previews(&self) -> Vec<(u32, Arc<WindowPreview>)> {
+        self.window_previews.clone()
+    }
+
+    pub fn set_window_preview(&mut self, id: u32, preview: WindowPreview) {
+        self.window_previews.retain(|(known, _)| *known != id);
+        if self.window_previews.len() >= MAX_HOST_WINDOWS {
+            self.window_previews.remove(0);
+        }
+        self.window_previews.push((id, Arc::new(preview)));
+        self.window_previews_revision += 1;
+    }
+
+    /// Ask the host for its app windows, a picture of one, or to serve one.
+    /// The window served is shared by every viewer; a display request
+    /// switches back.
+    pub fn request_window(&self, request: WindowRequest, out: &mut Vec<u8>) -> io::Result<()> {
+        if matches!(request, WindowRequest::Serve(0) | WindowRequest::Preview(0)) {
+            return Err(invalid("invalid window number"));
+        }
+        if !self.offers_windows() {
+            return Err(invalid("server does not offer its windows"));
+        }
+        if matches!(request, WindowRequest::Preview(_)) && !self.offers_window_previews() {
+            return Err(invalid("server does not offer window pictures"));
+        }
+        out.extend_from_slice(&fence_message(FENCE_REQUEST, &request.payload()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +430,94 @@ mod tests {
         out.clear();
         input.release_all(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn window_requests_need_an_offer_and_a_window_number() {
+        let mut input = state();
+        let mut out = Vec::new();
+        for request in [
+            WindowRequest::List,
+            WindowRequest::Serve(1),
+            WindowRequest::Preview(1),
+        ] {
+            assert!(input.request_window(request, &mut out).is_err());
+        }
+        input.set_serve_window(None);
+        assert!(input.offers_windows());
+        assert_eq!(input.serve_window(), None);
+        assert!(
+            input
+                .request_window(WindowRequest::Serve(0), &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+        // Pictures need an offer of their own: older hosts end the session
+        // on a request they do not know.
+        assert!(!input.offers_window_previews());
+        assert!(
+            input
+                .request_window(WindowRequest::Preview(1), &mut out)
+                .is_err()
+        );
+        input.set_window_previews_offered();
+        assert!(
+            input
+                .request_window(WindowRequest::Preview(0), &mut out)
+                .is_err()
+        );
+        assert!(out.is_empty());
+        for request in [
+            WindowRequest::List,
+            WindowRequest::Serve(0x0102_0304),
+            WindowRequest::Preview(0x0506_0708),
+        ] {
+            out.clear();
+            input.request_window(request, &mut out).unwrap();
+            let payload = request.payload();
+            assert_eq!(out, fence_message(FENCE_REQUEST, &payload));
+            let value = payload.strip_prefix(SERVE_WINDOW_FENCE).unwrap();
+            assert_eq!(parse_window_request(value), Some(request));
+        }
+        for malformed in [
+            &[][..],
+            &[0, 0],
+            &[1],
+            &[1, 0, 0, 1],
+            &[1, 0, 0, 0, 0],
+            &[1, 0, 0, 0, 1, 0],
+            &[2],
+            &[2, 0, 0, 0, 0],
+            &[2, 0, 0, 0, 1, 0],
+            &[3, 0, 0, 0, 1],
+        ] {
+            assert_eq!(parse_window_request(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn window_pictures_are_kept_per_window_and_bounded() {
+        let mut input = state();
+        let picture = |width| WindowPreview {
+            width,
+            height: 1,
+            pixels: vec![0; usize::from(width)],
+        };
+        for id in 1..=MAX_HOST_WINDOWS as u32 + 5 {
+            input.set_window_preview(id, picture(1));
+        }
+        let previews = input.window_previews();
+        assert_eq!(previews.len(), MAX_HOST_WINDOWS);
+        // The oldest went first.
+        assert_eq!(previews[0].0, 6);
+        // A new picture replaces the window's last one.
+        let revision = input.window_previews_revision();
+        input.set_window_preview(6, picture(2));
+        assert_eq!(input.window_previews_revision(), revision + 1);
+        let previews = input.window_previews();
+        assert_eq!(previews.len(), MAX_HOST_WINDOWS);
+        assert_eq!(previews.iter().filter(|(id, _)| *id == 6).count(), 1);
+        assert_eq!(*previews.last().unwrap().1, picture(2));
     }
 
     #[test]

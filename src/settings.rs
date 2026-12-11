@@ -85,6 +85,11 @@ pub fn load(config: &mut Config) {
     {
         config.windows_key = enabled;
     }
+    if let Ok(saved) = fs::read_to_string(dir.join("apps-view"))
+        && let Some(view) = crate::window_picker::View::from_name(saved.trim())
+    {
+        config.apps_view = view;
+    }
     let Ok(contents) = fs::read_to_string(dir.join("last-session")) else {
         return;
     };
@@ -173,4 +178,11 @@ pub fn save_zoom_shortcuts(enabled: bool) -> io::Result<()> {
 
 pub fn save_windows_key(enabled: bool) -> io::Result<()> {
     save_switch("windows-key", enabled)
+}
+
+/// Remember whether the APPS tab lists the host's windows or shows cards.
+pub fn save_apps_view(view: crate::window_picker::View) -> io::Result<()> {
+    let dir = directory().ok_or_else(|| io::Error::other("settings directory unavailable"))?;
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("apps-view"), view.name())
 }

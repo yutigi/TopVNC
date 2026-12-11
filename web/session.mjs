@@ -155,7 +155,7 @@ export function createSession(post) {
     }
     if (events & EVENT.POINTER_MODE) post({ type: "pointerMode", relative: current.connection.relativePointer() });
     if (events & EVENT.CAPABILITIES) {
-      post({ type: "capabilities", serveScale: current.connection.serveScale(), displays: [...current.connection.servedDisplays()] });
+      post({ type: "capabilities", serveScale: current.connection.serveScale(), displays: [...current.connection.servedDisplays()], window: current.connection.servedWindow() });
     }
     if (events & EVENT.CAPTURE_STATUS) post({ type: "captureStatus", status: current.connection.captureStatus() });
     if (events & EVENT.INPUT_STATUS) post({ type: "inputStatus", status: current.connection.inputStatus() });

@@ -7,9 +7,9 @@ use topvnc_rfb::messages::{
 use topvnc_rfb::protocol::{
     BUTTON_LEFT, CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING,
     FENCE_REQUEST, INPUT_STATUS_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_DISPLAY_FENCE,
-    SERVE_SCALE_ENCODING, SERVE_SCALE_FENCE,
+    SERVE_SCALE_ENCODING, SERVE_SCALE_FENCE, SERVE_WINDOW_ENCODING,
 };
-use topvnc_rfb::{CaptureStatus, Encoding, InputStatus};
+use topvnc_rfb::{CaptureStatus, Encoding, InputStatus, ServedDisplays, ServedWindow, WindowState};
 
 const CHALLENGE: [u8; 16] = [3; 16];
 
@@ -228,6 +228,57 @@ fn the_page_learns_when_the_host_rejects_its_input() {
     let malformed = host
         .channel
         .seal(&update(&[rect(1, 0, 1, 0, INPUT_STATUS_ENCODING)]))
+        .unwrap();
+    assert!(session.receive(&malformed, 0.0).is_err());
+}
+
+#[test]
+fn the_page_learns_about_a_served_window_and_can_switch_back() {
+    let (mut session, mut host) = signed_in(4096);
+    let displays = ServedDisplays {
+        served: 1,
+        count: 1,
+    };
+    host.send(
+        &mut session,
+        &update(&[rect(1, 1, 0, 0, SERVE_DISPLAY_ENCODING)]),
+        64,
+        0.0,
+    );
+    assert_eq!(session.served_displays(), Some(displays));
+    assert_eq!(session.served_window(), None);
+    let status = |state| update(&[rect(state, 0, 1, 2, SERVE_WINDOW_ENCODING)]);
+    for (code, state) in [
+        (1, WindowState::Live),
+        (2, WindowState::Hidden),
+        (3, WindowState::Closed),
+        (9, WindowState::Unavailable),
+    ] {
+        let events = host.send(&mut session, &status(code), 5, 0.0);
+        assert_eq!(events & EVENT_CAPABILITIES, EVENT_CAPABILITIES);
+        let id = 0x0001_0002;
+        assert_eq!(session.served_window(), Some(ServedWindow { id, state }));
+    }
+    // The display that was served before can be asked for again.
+    host.received.clear();
+    session.request_serve_display(1).unwrap();
+    let payload = [SERVE_DISPLAY_FENCE, &[1]].concat();
+    host.expect(&mut session, &fence_message(FENCE_REQUEST, &payload));
+    host.send(
+        &mut session,
+        &update(&[rect(0, 0, 0, 0, SERVE_WINDOW_ENCODING)]),
+        64,
+        0.0,
+    );
+    assert_eq!(session.served_window(), None);
+    // A list nobody asked for is checked and ignored.
+    let mut list = update(&[rect(0, 1, 0, 0, SERVE_WINDOW_ENCODING)]);
+    list.extend_from_slice(&0u32.to_be_bytes());
+    host.send(&mut session, &list, 3, 0.0);
+    // A malformed announcement fails the session.
+    let malformed = host
+        .channel
+        .seal(&update(&[rect(1, 0, 0, 0, SERVE_WINDOW_ENCODING)]))
         .unwrap();
     assert!(session.receive(&malformed, 0.0).is_err());
 }

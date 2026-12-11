@@ -197,6 +197,15 @@ impl Connection {
             .unwrap_or_default()
     }
 
+    /// 0 while the host serves a display, or the state of the app window it
+    /// serves instead: 1 live, 2 minimized or hidden, 3 closed, 4 not live
+    /// for another reason. See [`topvnc_rfb::WindowState`]. Asking for a
+    /// display switches back.
+    #[wasm_bindgen(js_name = servedWindow)]
+    pub fn served_window(&self) -> u16 {
+        topvnc_rfb::window_status_fields(self.inner.served_window()).0
+    }
+
     #[wasm_bindgen(js_name = requestServeDisplay)]
     pub fn request_serve_display(&mut self, display: u8) -> JsResult<()> {
         self.inner.request_serve_display(display).map_err(error)

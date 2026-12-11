@@ -256,7 +256,8 @@ impl Gpu {
 pub struct Layer {
     texture: wgpu::Texture,
     queue: wgpu::Queue,
-    placement: wgpu::Buffer,
+    /// One placement for each draw of a frame, see [`MAX_DRAWS`].
+    placements: wgpu::Buffer,
     /// Bind groups sampling with nearest and linear filtering.
     bind_groups: [wgpu::BindGroup; 2],
     width: u32,
@@ -310,6 +311,12 @@ impl Layer {
     }
 }
 
+/// The most draws in a frame, as in the shader's `placements`. All of them
+/// are written before any is drawn, so each has a place of its own: a layer
+/// can be drawn more than once.
+const MAX_DRAWS: usize = 4;
+const PLACEMENT_BYTES: usize = size_of::<[f32; 8]>();
+
 /// One layer to draw: where in the window, in physical pixels, and which
 /// part of the layer, in its pixels, both as x, y, width, and height.
 pub struct Draw<'a> {
@@ -343,7 +350,7 @@ struct Placement {
 
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var image_sampler: sampler;
-@group(0) @binding(2) var<uniform> placement: Placement;
+@group(0) @binding(2) var<uniform> placements: array<Placement, 4>;
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
@@ -351,7 +358,8 @@ struct Varyings {
 };
 
 @vertex
-fn vertex(@builtin(vertex_index) index: u32) -> Varyings {
+fn vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) draw: u32) -> Varyings {
+    let placement = placements[draw];
     // Two triangles covering the rectangle.
     let corner = vec2<f32>(
         f32(index == 1u || index == 4u || index == 5u),
@@ -591,8 +599,9 @@ impl Presenter {
         draws: &[Draw<'_>],
         frame: wgpu::SurfaceTexture,
     ) -> Result<(), Box<dyn Error>> {
+        assert!(draws.len() <= MAX_DRAWS);
         let (width, height) = (f64::from(self.config.width), f64::from(self.config.height));
-        for draw in draws {
+        for (index, draw) in draws.iter().enumerate() {
             let [x, y, w, h] = draw.target;
             let [u, v, uw, vh] = draw.source;
             let (layer_width, layer_height) =
@@ -607,9 +616,11 @@ impl Presenter {
                 ((u + uw) / layer_width) as f32,
                 ((v + vh) / layer_height) as f32,
             ];
-            self.gpu
-                .queue
-                .write_buffer(&draw.layer.placement, 0, bytemuck::cast_slice(&placement));
+            self.gpu.queue.write_buffer(
+                &draw.layer.placements,
+                (index * PLACEMENT_BYTES) as u64,
+                bytemuck::cast_slice(&placement),
+            );
         }
         let view = frame
             .texture
@@ -635,9 +646,9 @@ impl Presenter {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            for draw in draws {
+            for (index, draw) in (0..).zip(draws) {
                 pass.set_bind_group(0, &draw.layer.bind_groups[usize::from(draw.smooth)], &[]);
-                pass.draw(0..6, 0..1);
+                pass.draw(0..6, index..index + 1);
             }
         }
         self.gpu.queue.submit([encoder.finish()]);
@@ -712,9 +723,9 @@ impl LayerFactory {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let placement = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("TopVNC layer placement"),
-            size: 32,
+        let placements = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("TopVNC layer placements"),
+            size: (MAX_DRAWS * PLACEMENT_BYTES) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -733,7 +744,7 @@ impl LayerFactory {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: placement.as_entire_binding(),
+                        resource: placements.as_entire_binding(),
                     },
                 ],
             })
@@ -742,7 +753,7 @@ impl LayerFactory {
         Layer {
             texture,
             queue: self.gpu.queue.clone(),
-            placement,
+            placements,
             bind_groups,
             width: width.max(1),
             height: height.max(1),
