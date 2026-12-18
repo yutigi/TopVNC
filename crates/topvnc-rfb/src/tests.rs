@@ -2,8 +2,8 @@ use super::*;
 use flate2::{Compress, Compression, FlushCompress};
 use protocol::{
     CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, FENCE_MESSAGE, FENCE_REQUEST,
-    INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
-    WINDOW_LIST_KIND,
+    INPUT_STATUS_ENCODING, MAX_EXTENDED_CUT_TEXT_BYTES, MAX_FENCE_PAYLOAD,
+    MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES, WINDOW_LIST_KIND,
 };
 
 /// A JPEG picture of `width` by `height` pixels in one color.
@@ -114,6 +114,7 @@ fn mixed_stream() -> Vec<u8> {
     stream.push(2); // Bell.
     stream.extend_from_slice(&fence(FENCE_REQUEST, b"probe"));
     stream.extend_from_slice(&cut_text(b"copied"));
+    stream.extend_from_slice(&[3, 0, 0, 0, 0xff, 0xff, 0xff, 0xfb, 8, 0, 0, 1, 9]);
     stream.push(CONTINUOUS_UPDATES_MESSAGE);
     let mut tight_fill = rect_header(10, 10, 6, 6, tight::TIGHT_ENCODING);
     tight_fill.extend_from_slice(&[0x80, 0x12, 0x34, 0x56]);
@@ -199,6 +200,7 @@ fn messages_are_independent_of_chunk_boundaries() {
             "Bell",
             "Fence { flags: 2147483648, payload: [112, 114, 111, 98, 101] }",
             "CutText([99, 111, 112, 105, 101, 100])",
+            "ExtendedCutText([8, 0, 0, 1, 9])",
             "EndOfContinuousUpdates",
             "UpdateStart",
             "size 16x16",
@@ -423,6 +425,17 @@ fn malformed_headers_are_rejected_before_their_bodies_arrive() {
                 .chain((MAX_SERVER_CUT_TEXT_BYTES as u32 + 1).to_be_bytes())
                 .collect(),
             "server clipboard text is too large",
+        ),
+        (
+            [3, 0, 0, 0]
+                .into_iter()
+                .chain((-(MAX_EXTENDED_CUT_TEXT_BYTES as i32) - 1).to_be_bytes())
+                .collect(),
+            "extended clipboard message is too large",
+        ),
+        (
+            [3, 0, 0, 0, 0x80, 0, 0, 0].to_vec(),
+            "extended clipboard message is too large",
         ),
     ];
     for (bytes, message) in cases {

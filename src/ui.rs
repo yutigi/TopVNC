@@ -58,6 +58,9 @@ pub struct Config {
     /// On Windows viewers, send shortcuts with the Windows key, such as
     /// Win+Space, to the remote computer while the viewer has focus.
     pub windows_key: bool,
+    /// Share copied text with the host while the viewer has focus, and put
+    /// text copied on the host on this computer's clipboard.
+    pub clipboard: bool,
     /// Presentation limit in frames per second; 0 presents every frame as
     /// it arrives.
     pub fps: usize,
@@ -93,6 +96,7 @@ impl Default for Config {
             window_size: "1280x720".into(),
             zoom_shortcuts: true,
             windows_key: true,
+            clipboard: true,
             fps: 0,
             quality: Quality::Smooth,
             compression: Compression::Tight,
@@ -2671,13 +2675,19 @@ pub const LIVE_MOTION_IMMEDIATE: Box2 = Box2 {
 pub const LIVE_DEBUG: Box2 = Box2 {
     x: 24,
     y: 656,
-    w: 190,
+    w: 132,
+    h: 42,
+};
+pub const LIVE_CLIPBOARD: Box2 = Box2 {
+    x: 160,
+    y: 656,
+    w: 120,
     h: 42,
 };
 pub const DISCONNECT: Box2 = Box2 {
-    x: 226,
+    x: 284,
     y: 656,
-    w: 190,
+    w: 132,
     h: 42,
 };
 const SLIDER_LEFT: usize = 36;
@@ -2945,6 +2955,8 @@ pub fn overlay(
         },
         config.debug,
     );
+    // Lit while text is shared.
+    canvas.button(LIVE_CLIPBOARD, "CLIPBOARD", config.clipboard);
     canvas.button(DISCONNECT, "DISCONNECT", false);
 }
 
@@ -3471,6 +3483,19 @@ mod tests {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
             assert!(area.y + area.h < LIVE_DISPLAY_ROW.y);
         }
+        // The last row holds three buttons side by side.
+        let last = [
+            (LIVE_DEBUG, "DEBUG: OFF"),
+            (LIVE_CLIPBOARD, "CLIPBOARD"),
+            (DISCONNECT, "DISCONNECT"),
+        ];
+        for (area, name) in last {
+            assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
+        }
+        for pair in last.windows(2) {
+            assert!(pair[0].0.x + pair[0].0.w < pair[1].0.x);
+        }
+        const { assert!(DISCONNECT.x + DISCONNECT.w <= LIVE_FULLSCREEN.x + LIVE_FULLSCREEN.w) };
         // The served size is below.
         const { assert!(LIVE_DISPLAY_ROW.y + LIVE_DISPLAY_ROW.h < 178) };
         // "DISPLAY" ends before the first button.

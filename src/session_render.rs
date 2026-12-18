@@ -25,6 +25,7 @@ pub struct RenderOptions {
     pub relative_mouse: bool,
     zoom_shortcuts: bool,
     windows_key: bool,
+    clipboard: bool,
     pub ui_scale: f32,
     pub debug: bool,
     pub open: bool,
@@ -51,6 +52,7 @@ impl RenderOptions {
             relative_mouse: config.relative_mouse,
             zoom_shortcuts: config.zoom_shortcuts,
             windows_key: config.windows_key,
+            clipboard: config.clipboard,
             ui_scale: config.ui_scale,
             debug: config.debug,
             open: false,
@@ -76,6 +78,7 @@ impl RenderOptions {
             relative_mouse: self.relative_mouse,
             zoom_shortcuts: self.zoom_shortcuts,
             windows_key: self.windows_key,
+            clipboard: self.clipboard,
             ui_scale: self.ui_scale,
             debug: self.debug,
             ..Config::default()
@@ -437,6 +440,19 @@ mod tests {
         config.windows_key = false;
         let disabled = RenderOptions::new(&config, size, 1.0);
         assert!(!disabled.config().windows_key);
+        assert!(enabled != disabled);
+    }
+
+    #[test]
+    fn session_overlay_reflects_clipboard_changes() {
+        let mut config = Config::default();
+        let size = PhysicalSize::new(800, 600);
+        let enabled = RenderOptions::new(&config, size, 1.0);
+        assert!(enabled.config().clipboard);
+
+        config.clipboard = false;
+        let disabled = RenderOptions::new(&config, size, 1.0);
+        assert!(!disabled.config().clipboard);
         assert!(enabled != disabled);
     }
 }

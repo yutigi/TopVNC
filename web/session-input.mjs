@@ -13,8 +13,9 @@ export const MOTION_RETRY_MS = 16;
 
 // `connection` is the WebAssembly Connection, `socket` anything with a
 // `bufferedAmount`, `send()` flushes the connection's output to the socket,
-// and `fail(error)` closes the session after an error outside a page message.
-export function createInput(connection, socket, { send, fail, timers = globalThis }) {
+// `clipboardRefused()` says the host cannot receive the clipboard text, and
+// `fail(error)` closes the session after an error outside a page message.
+export function createInput(connection, socket, { send, fail, clipboardRefused, timers = globalThis }) {
   let held;
   let retry;
 
@@ -78,6 +79,12 @@ export function createInput(connection, socket, { send, fail, timers = globalThi
         break;
       case "text":
         connection.typeText(message.text);
+        break;
+      case "clipboard":
+        if (!connection.sendClipboard(message.text)) clipboardRefused?.();
+        break;
+      case "clipboardShared":
+        connection.setClipboardShared(message.shared);
         break;
       case "release":
         discard();

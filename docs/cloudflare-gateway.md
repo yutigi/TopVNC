@@ -770,6 +770,14 @@ background. Afterwards, read the `/ws` CPU times in Workers analytics.
   computer. Turn off **Settings → Win key in fullscreen** to keep the Windows
   key on this computer. The browser saves this preference. Live validation is
   pending; see [spec 025](../specs/025-windows-key-shortcuts/spec.md).
+- **Clipboard**: text copied on the host is put on this browser's clipboard, and
+  **Ctrl + V** or **Cmd + V** sends this browser's text before the shortcut.
+  Remember that a Windows host pastes with **Ctrl + V**: on a Mac, or on a phone,
+  use **Settings → Send clipboard to host** first. The browser may ask for
+  permission. Some browsers accept the host's text only after the next tap or
+  key. Turn off **Settings → Share clipboard** to keep the clipboards separate;
+  the browser saves this preference. Live validation is pending; see
+  [spec 028](../specs/028-clipboard-sharing/spec.md).
 - **Appearance** follows the accepted [mobile reference](../design/topvnc-mobile-wireframe/): paper surfaces, olive accents, rounded controls and locally bundled DM Sans / IBM Plex Mono fonts. At widths of at least 900 CSS pixels with a fine primary pointer and hover, desktop browsers use a full-width remote view below the header, with physical keyboard/mouse input, Fit, Fullscreen and settings. The entire touch deck, dock and FPS overlay are hidden regardless of saved layout. Coarse-pointer devices retain mobile controls, including landscape phones and wide touch tablets. The [separate desktop design](../design/topvnc-desktop-wireframe/) is a simulated prototype.
 - **Session settings** stays in the header on desktop and mobile. It contains Display, Served size, Picture quality, fullscreen, Debug / Stats, encryption status and Disconnect. Display and served size appear only when advertised by the host; otherwise their unavailable explanations remain visible. While it is open, keys never reach the host; Escape closes it from anywhere on the page and returns focus to where it was, normally the remote screen, so hardware keys reach the host again. The desktop design Site includes clearly simulated equivalents and example diagnostic values.
 - **Mobile thumb dock**: Keys / Type / Pointer / Enter stays in the same order across

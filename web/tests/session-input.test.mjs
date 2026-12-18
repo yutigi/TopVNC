@@ -15,6 +15,8 @@ function fixture() {
     keyCode: record("keyCode"),
     keySym: record("keySym"),
     typeText: record("typeText"),
+    setClipboardShared: record("setClipboardShared"),
+    sendClipboard: (text) => calls.push(["sendClipboard", text]) && text !== "refused",
     releaseAll: record("releaseAll"),
     setQuality: record("setQuality"),
     requestServeScale: record("requestServeScale"),
@@ -22,9 +24,10 @@ function fixture() {
   };
   const socket = { bufferedAmount: 0 };
   const failures = [];
-  const sends = { count: 0 };
+  const sends = { count: 0, refused: 0 };
   const input = createInput(connection, socket, {
     send: () => sends.count++,
+    clipboardRefused: () => sends.refused++,
     fail: (error) => failures.push(error),
   });
   return { calls, connection, socket, input, failures, sends };
@@ -154,4 +157,14 @@ test("a failure while retrying is reported, not thrown from the timer", () => {
     assert.equal(failures.length, 1);
     assert.equal(failures[0].message, "closed");
   });
+});
+
+test("clipboard text goes to the host and a refusal is reported", () => {
+  const { calls, input, sends } = fixture();
+  input.handle({ kind: "clipboard", text: "สวัสดี" });
+  assert.deepEqual([sends.count, sends.refused], [1, 0]);
+  input.handle({ kind: "clipboard", text: "refused" });
+  input.handle({ kind: "clipboardShared", shared: false });
+  assert.equal(sends.refused, 1);
+  assert.deepEqual(calls.map(([name]) => name), ["sendClipboard", "sendClipboard", "setClipboardShared"]);
 });

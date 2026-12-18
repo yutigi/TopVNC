@@ -144,7 +144,7 @@ fn encrypted_native_session_carries_incremental_pixels_clipboard_and_input() {
         assert_eq!(received.pixels(), source.pixels());
         source.pixels_mut()[4] = 0xff0000;
         host.server.update_framebuffer(&source).unwrap();
-        let clipboard = b"native TLS clipboard secret marker 0123456789";
+        let clipboard = "native TLS clipboard secret marker 0123456789";
         host.server.set_clipboard_text(clipboard).unwrap();
         writer.request_update(true, 192, 128).unwrap();
         pixels(&mut session, &mut received);
@@ -185,7 +185,7 @@ fn encrypted_native_session_carries_incremental_pixels_clipboard_and_input() {
             for secret in [
                 b"RFB 003.008\n".as_slice(),
                 b"TopVNC encrypted native automation fixture",
-                clipboard.as_slice(),
+                clipboard.as_bytes(),
                 &[0x56, 0x34, 0x12, 0, 0x56, 0x34, 0x12, 0],
                 &[4, 1, 0, 0, 0x12, 0x34, 0xab, 0xcd],
                 &[5, 1, 0, 19, 0, 37],

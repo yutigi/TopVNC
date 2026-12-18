@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod clipboard;
 mod decode;
 mod framebuffer;
 mod handshake;
@@ -19,6 +20,7 @@ pub mod protocol;
 mod reader;
 pub mod tight;
 
+pub use clipboard::{ClipboardChannel, latin1_text, normalize_text, windows_line_endings};
 pub use decode::{Decoded, RectDecoder};
 pub use framebuffer::{DamageRect, Framebuffer, validate_framebuffer_size};
 pub use handshake::{ClientHandshake, HandshakeStatus, negotiate, negotiate_with_encoding};
@@ -37,9 +39,10 @@ pub use reader::{MessageReader, Rect, ServerMessage};
 
 use protocol::{
     CAPTURE_STATUS_ENCODING, CLIENT_TIGHT_COMPRESS_LEVEL, CONTINUOUS_UPDATES_ENCODING,
-    DESKTOP_SIZE_ENCODING, EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_ENCODING, INPUT_STATUS_ENCODING,
-    POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
-    SERVE_WINDOW_ENCODING, WINDOW_PREVIEW_ENCODING, ZLIB_ENCODING,
+    DESKTOP_SIZE_ENCODING, EXTENDED_CLIPBOARD_ENCODING, EXTENDED_MOUSE_BUTTONS_ENCODING,
+    FENCE_ENCODING, INPUT_STATUS_ENCODING, POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING,
+    SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING, SERVE_WINDOW_ENCODING, WINDOW_PREVIEW_ENCODING,
+    ZLIB_ENCODING,
 };
 use std::io;
 
@@ -194,6 +197,7 @@ impl Encoding {
             WINDOW_PREVIEW_ENCODING,
             CAPTURE_STATUS_ENCODING,
             INPUT_STATUS_ENCODING,
+            EXTENDED_CLIPBOARD_ENCODING,
         ]);
         // Relative motion for games that capture the mouse, and the back
         // and forward buttons.

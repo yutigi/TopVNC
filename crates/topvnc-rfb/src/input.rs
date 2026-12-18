@@ -3,6 +3,7 @@
 //! Every method appends the messages to send to `out`; the caller writes
 //! them to its transport in order.
 
+use crate::clipboard::{ClipboardChannel, latin1_text, normalize_text};
 use crate::invalid;
 use crate::messages::{fence_message, key_event, pointer_event, set_encodings_message};
 use crate::protocol::MAX_HOST_WINDOWS;
@@ -92,6 +93,16 @@ pub struct InputState {
     /// The buttons last sent.
     buttons: u16,
     held_keys: Vec<u32>,
+    clipboard: ClipboardChannel,
+    clipboard_shared: bool,
+    /// The host finished its first update. Clipboard text before that was
+    /// on the host before this viewer connected.
+    updated: bool,
+    /// The text both clipboards last had in common.
+    synced_clipboard: Option<String>,
+    /// Text to send after the first update, once the host had the chance to
+    /// say that it accepts more than Latin-1.
+    early_clipboard: Option<String>,
 }
 
 impl InputState {
@@ -113,6 +124,11 @@ impl InputState {
             position: (0, 0),
             buttons: 0,
             held_keys: Vec::new(),
+            clipboard: ClipboardChannel::client(),
+            clipboard_shared: true,
+            updated: false,
+            synced_clipboard: None,
+            early_clipboard: None,
         }
     }
 
@@ -202,6 +218,82 @@ impl InputState {
             out.extend_from_slice(&key_event(keysym, false));
         }
         self.send_buttons(0, out);
+    }
+
+    /// Share clipboard text with the host (the default), or neither send
+    /// nor accept any.
+    pub fn set_clipboard_shared(&mut self, shared: bool) {
+        self.clipboard_shared = shared;
+        self.synced_clipboard = None;
+        self.early_clipboard = None;
+    }
+
+    /// The viewer's clipboard holds `text`: send it unless the host already
+    /// has it. Returns `false` when it cannot be sent, being too long or
+    /// having characters that a host limited to Latin-1 cannot receive.
+    /// Text given before the first update is sent after it.
+    pub fn send_clipboard(&mut self, text: &str, out: &mut Vec<u8>) -> io::Result<bool> {
+        let text = normalize_text(text);
+        if !self.clipboard_shared
+            || text.is_empty()
+            || self.synced_clipboard.as_deref() == Some(&*text)
+        {
+            return Ok(true);
+        }
+        if !self.updated {
+            self.early_clipboard = Some(text.into_owned());
+            return Ok(true);
+        }
+        let sent = self.clipboard.send(&text, true, out)?;
+        if sent {
+            self.synced_clipboard = Some(text.into_owned());
+        }
+        Ok(sent)
+    }
+
+    /// The server sent Latin-1 clipboard text. Returns the text to put on
+    /// the viewer's clipboard, if any.
+    pub fn server_cut_text(&mut self, text: &[u8]) -> Option<String> {
+        self.received_clipboard(latin1_text(text))
+    }
+
+    /// The server sent an Extended Clipboard message. Returns the text to
+    /// put on the viewer's clipboard, if any.
+    pub fn server_extended_cut_text(
+        &mut self,
+        body: &[u8],
+        out: &mut Vec<u8>,
+    ) -> io::Result<Option<String>> {
+        let answer = out.len();
+        let text = self.clipboard.receive(body, out)?;
+        if !self.clipboard_shared && !ClipboardChannel::is_capabilities(body) {
+            // Neither ask for the host's text nor hand over an offered one.
+            out.truncate(answer);
+        }
+        Ok(text.and_then(|text| self.received_clipboard(text)))
+    }
+
+    fn received_clipboard(&mut self, text: String) -> Option<String> {
+        // An empty text means the host copied something else, such as a
+        // picture; the viewer keeps what it has.
+        if !self.clipboard_shared
+            || !self.updated
+            || text.is_empty()
+            || self.synced_clipboard.as_ref() == Some(&text)
+        {
+            return None;
+        }
+        self.synced_clipboard = Some(text.clone());
+        Some(text)
+    }
+
+    /// The server's framebuffer update ended.
+    pub fn update_finished(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.updated = true;
+        if let Some(text) = self.early_clipboard.take() {
+            self.send_clipboard(&text, out)?;
+        }
+        Ok(())
     }
 
     /// Whether the server asks for relative motion: the viewer should lock
@@ -404,6 +496,54 @@ mod tests {
             POINTER_MOTION_CHANGE_ENCODING,
             EXTENDED_MOUSE_BUTTONS_ENCODING,
         ])
+    }
+
+    #[test]
+    fn clipboard_text_is_synced_once_and_only_while_shared() {
+        let mut input = state();
+        let mut out = Vec::new();
+        // What the host had before this viewer connected is left there.
+        assert_eq!(input.server_cut_text(b"old"), None);
+        // And text to send waits until the host's capabilities are known.
+        assert!(input.send_clipboard("\u{e01}", &mut out).unwrap());
+        assert!(out.is_empty());
+        let capabilities = [0x1f, 0, 0, 1, 0, 0x10, 0, 0];
+        let mut extended = state();
+        assert!(extended.send_clipboard("\u{e01}", &mut out).unwrap());
+        extended
+            .server_extended_cut_text(&capabilities, &mut out)
+            .unwrap();
+        out.clear();
+        extended.update_finished(&mut out).unwrap();
+        assert_eq!(out[8..12], [0x10, 0, 0, 1]);
+        out.clear();
+        input.update_finished(&mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(input.server_cut_text(b"new").as_deref(), Some("new"));
+        // Neither side's text is sent back to it.
+        assert!(input.send_clipboard("new", &mut out).unwrap());
+        assert!(out.is_empty());
+        assert!(input.send_clipboard("mine\r\n", &mut out).unwrap());
+        assert_eq!(out, [&[6, 0, 0, 0, 0, 0, 0, 5][..], b"mine\n"].concat());
+        assert_eq!(input.server_cut_text(b"mine\n"), None);
+        // A host that copied a picture does not clear the viewer's text.
+        assert_eq!(input.server_cut_text(b""), None);
+        out.clear();
+        assert!(!input.send_clipboard("\u{e01}", &mut out).unwrap());
+
+        input.set_clipboard_shared(false);
+        assert!(input.send_clipboard("private", &mut out).unwrap());
+        assert_eq!(input.server_cut_text(b"ignored"), None);
+        // The host's offer is not taken up.
+        let offer = [8, 0, 0, 1];
+        assert_eq!(
+            input.server_extended_cut_text(&offer, &mut out).unwrap(),
+            None
+        );
+        assert!(out.is_empty());
+        input.set_clipboard_shared(true);
+        input.server_extended_cut_text(&offer, &mut out).unwrap();
+        assert_eq!(out[8..], [2, 0, 0, 1]);
     }
 
     #[test]

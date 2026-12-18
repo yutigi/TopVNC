@@ -9,9 +9,8 @@ use crate::desktop_host::{
     DesktopImage, DisplayArea, DisplayChange, DisplayFollower, DisplayPlan, DisplaySelection,
     Downscaler, KeyIdentity, MAX_DISPLAYS, MouseMode, PointerModeHint, PointerOwner,
     PointerTransition, Rect, RemoteInputState, Rotation, WHEEL_DELTA, absolute_mouse_coordinate,
-    connected_displays, is_secure_attention, latin1_from_unicode, latin1_to_utf16,
-    native_coordinate, served_size, unicode_key_units, validate_capture_dimensions,
-    windows_key_identity,
+    connected_displays, is_secure_attention, native_coordinate, served_size, unicode_key_units,
+    validate_capture_dimensions, windows_key_identity,
 };
 use crate::desktop_host::{
     MAX_CLIPBOARD_CHARS, ServeOptions, ServerNotice, VirtualKey, parse_serve_arguments,
@@ -716,7 +715,7 @@ fn serve_desktop(
 ) -> Result<(), Box<dyn Error>> {
     let mut damage = Vec::new();
     let mut clipboard_sequence = unsafe { GetClipboardSequenceNumber() };
-    match read_system_clipboard_latin1() {
+    match read_system_clipboard() {
         Ok(text) => server.set_clipboard_text(&text)?,
         Err(error) => report(ServerNotice::Message(format!(
             "Could not read the initial system clipboard: {error}"
@@ -781,7 +780,7 @@ fn serve_desktop(
             clipboard_sequence = current_sequence;
             // Text a viewer just set was already sent to every viewer.
             if current_sequence != remote_clipboard_sequence.load(Ordering::Acquire) {
-                match read_system_clipboard_latin1() {
+                match read_system_clipboard() {
                     Ok(text) => {
                         if let Err(error) = server.set_clipboard_text(&text) {
                             report(ServerNotice::Message(format!(
@@ -1409,14 +1408,14 @@ fn run_input(
                 }
                 injection = send_inputs(&button_inputs(previous, buttons)).and(injection);
             }
-            ClientEvent::ClipboardText { text, .. } => {
+            ClientEvent::ClipboardText { client_id, text } => {
                 match set_system_clipboard(&text) {
                     Ok(sequence) => remote_clipboard_sequence.store(sequence, Ordering::Release),
                     Err(error) => report(ServerNotice::Message(format!(
                         "Could not update the system clipboard: {error}"
                     ))),
                 }
-                if let Err(error) = server.set_clipboard_text(&text) {
+                if let Err(error) = server.relay_clipboard_text(client_id, &text) {
                     report(ServerNotice::Message(format!(
                         "Could not notify other VNC clients about clipboard text: {error}"
                     )));
@@ -1923,7 +1922,8 @@ fn inject_pointer((x, y): (i32, i32), transition: PointerTransition) -> std::io:
     send_inputs(&inputs)
 }
 
-fn read_system_clipboard_latin1() -> Result<Vec<u8>, Box<dyn Error>> {
+/// The text on the system clipboard, or empty text when it holds none.
+fn read_system_clipboard() -> Result<String, Box<dyn Error>> {
     let mut opened = false;
     for _ in 0..10 {
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
@@ -1938,7 +1938,7 @@ fn read_system_clipboard_latin1() -> Result<Vec<u8>, Box<dyn Error>> {
     let result = (|| {
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
         if handle.is_null() {
-            return Ok(Vec::new());
+            return Ok(String::new());
         }
         let byte_len = unsafe { GlobalSize(handle) };
         if byte_len > 2 * (MAX_CLIPBOARD_CHARS + 1) {
@@ -1953,21 +1953,35 @@ fn read_system_clipboard_latin1() -> Result<Vec<u8>, Box<dyn Error>> {
         let end = utf16.iter().position(|unit| *unit == 0).unwrap_or(words);
         let text = String::from_utf16_lossy(&utf16[..end]);
         unsafe { GlobalUnlock(handle) };
-        Ok(latin1_from_unicode(&text))
+        Ok(topvnc::normalize_text(&text).into_owned())
     })();
     unsafe { CloseClipboard() };
     result
 }
 
-fn set_system_clipboard(text: &[u8]) -> Result<u32, Box<dyn Error>> {
-    set_clipboard_utf16(&latin1_to_utf16(text))
+/// Returns the clipboard's sequence number afterwards.
+fn set_system_clipboard(text: &str) -> Result<u32, Box<dyn Error>> {
+    let utf16: Vec<u16> = topvnc::windows_line_endings(text)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    set_clipboard_utf16(&utf16)
 }
 
-/// Put Unicode text from the TopVNC window, such as the WEB tab's app URL,
-/// on the system clipboard.
+/// Changes whenever any app writes the system clipboard.
+pub fn clipboard_revision() -> u64 {
+    u64::from(unsafe { GetClipboardSequenceNumber() })
+}
+
+/// The system clipboard's text for a viewer session.
+pub fn read_clipboard_text() -> Result<String, String> {
+    read_system_clipboard().map_err(|error| error.to_string())
+}
+
+/// Put text from the TopVNC window, such as the WEB tab's app URL or text
+/// copied on the host, on the system clipboard.
 pub fn copy_text(text: &str) -> Result<(), String> {
-    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    set_clipboard_utf16(&utf16)
+    set_system_clipboard(text)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }

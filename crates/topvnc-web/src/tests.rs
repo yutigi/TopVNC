@@ -309,6 +309,53 @@ fn the_page_learns_when_the_host_cannot_capture_its_desktop() {
 }
 
 #[test]
+fn copied_text_crosses_in_both_directions() {
+    let (mut session, mut host) = signed_in(1000);
+    let mut clipboard = topvnc_rfb::ClipboardChannel::server();
+    let mut message = Vec::new();
+    // Text the host had before is not handed to the page.
+    clipboard.send("old", false, &mut message).unwrap();
+    clipboard.announce(&mut message);
+    message.extend(update(&[]));
+    let events = host.send(&mut session, &message, 7, 0.0);
+    assert_eq!(events & EVENT_CLIPBOARD, 0);
+    // The capabilities answer, then the next update request.
+    host.collect(&mut session);
+    host.received.clear();
+
+    message.clear();
+    clipboard
+        .send(
+            "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}",
+            false,
+            &mut message,
+        )
+        .unwrap();
+    let events = host.send(&mut session, &message, 5, 0.0);
+    assert_ne!(events & EVENT_CLIPBOARD, 0);
+    let text = session.take_clipboard().unwrap();
+    assert_eq!(text, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}");
+    assert_eq!(session.take_clipboard(), None);
+
+    // Text from the host is not sent back, new text is.
+    assert!(session.send_clipboard(&text).unwrap());
+    host.collect(&mut session);
+    assert!(host.received.is_empty());
+    assert!(session.send_clipboard("\u{e01}").unwrap());
+    host.collect(&mut session);
+    let sent = clipboard
+        .receive(&host.received[8..], &mut Vec::new())
+        .unwrap();
+    assert_eq!(sent.as_deref(), Some("\u{e01}"));
+
+    session.set_clipboard_shared(false);
+    message.clear();
+    clipboard.send("private", false, &mut message).unwrap();
+    let events = host.send(&mut session, &message, 1000, 0.0);
+    assert_eq!(events & EVENT_CLIPBOARD, 0);
+}
+
+#[test]
 fn measures_round_trips_with_fences() {
     let (mut session, mut host) = signed_in(4096);
     session.ping(100.0).unwrap();

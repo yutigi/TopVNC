@@ -6,13 +6,13 @@ use crate::desktop_host::{
     DisplayBounds, DisplaySelection, FrameDamage, FrameSlot, HostPermissions, KeyIdentity,
     MAC_FLAG_ALPHA_SHIFT, MAX_CLIPBOARD_CHARS, MacKeyCode, MouseMode, PointerTransition, Rect,
     RemoteInputState, Rotation, ServeOptions, ServerNotice, capture_rate, display_point,
-    frame_damage, latin1_from_unicode, latin1_to_string, macos_event_flags, macos_key_flags,
-    macos_key_identity, macos_modifier_flags, parse_serve_arguments, relative_point,
-    report_serving, served_size, unicode_key_units, validate_capture_dimensions,
+    frame_damage, macos_event_flags, macos_key_flags, macos_key_identity, macos_modifier_flags,
+    parse_serve_arguments, relative_point, report_serving, served_size, unicode_key_units,
+    validate_capture_dimensions,
 };
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen};
@@ -385,12 +385,12 @@ fn serve_desktop(
     capture: DisplayCapture,
     mut framebuffer: Framebuffer,
     placement: &Mutex<InputPlacement>,
-    remote_clipboard: &Mutex<Option<Vec<u8>>>,
+    remote_clipboard: &Mutex<Option<String>>,
     shutdown: &AtomicBool,
     report: &(dyn Fn(ServerNotice) + Sync),
 ) -> Result<(), Box<dyn Error>> {
     let mut pasteboard = Pasteboard::new();
-    match pasteboard.read_latin1() {
+    match pasteboard.read() {
         Ok(text) => server.set_clipboard_text(&text)?,
         Err(error) => report(ServerNotice::Message(format!(
             "Could not read the initial pasteboard: {error}"
@@ -440,7 +440,7 @@ fn serve_desktop(
         if last_pasteboard_poll.elapsed() >= PASTEBOARD_POLL_INTERVAL {
             last_pasteboard_poll = Instant::now();
             if pasteboard.changed_locally() {
-                match pasteboard.read_latin1() {
+                match pasteboard.read() {
                     Ok(text) => {
                         if let Err(error) = server.set_clipboard_text(&text) {
                             report(ServerNotice::Message(format!(
@@ -1080,6 +1080,16 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     }
 }
 
+/// Changes whenever any app writes the general pasteboard.
+pub fn clipboard_revision() -> u64 {
+    autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as u64)
+}
+
+/// The general pasteboard's text for a viewer session.
+pub fn read_clipboard_text() -> Result<String, String> {
+    autoreleasepool(|_| Pasteboard::new().read().map_err(Into::into))
+}
+
 /// The general pasteboard, tracking which changes this host made itself.
 struct Pasteboard {
     pasteboard: Retained<NSPasteboard>,
@@ -1104,23 +1114,23 @@ impl Pasteboard {
         changed
     }
 
-    fn read_latin1(&self) -> Result<Vec<u8>, &'static str> {
+    fn read(&self) -> Result<String, &'static str> {
         let Some(text) = self
             .pasteboard
             .stringForType(unsafe { NSPasteboardTypeString })
         else {
-            return Ok(Vec::new());
+            return Ok(String::new());
         };
         // UTF-16 length bounds the character count.
         if text.length() > 2 * MAX_CLIPBOARD_CHARS {
             return Err("pasteboard text exceeds clipboard limits");
         }
-        Ok(latin1_from_unicode(&text.to_string()))
+        Ok(topvnc::normalize_text(&text.to_string()).into_owned())
     }
 
     /// Write viewer text, recording the change so it is not echoed back.
-    fn write(&mut self, text: &[u8]) -> Result<(), &'static str> {
-        let text = NSString::from_str(&latin1_to_string(text));
+    fn write(&mut self, text: &str) -> Result<(), &'static str> {
+        let text = NSString::from_str(text);
         self.pasteboard.clearContents();
         let written = self
             .pasteboard
@@ -1137,7 +1147,7 @@ impl Pasteboard {
 fn run_input(
     server: &VncServer,
     placement: &Mutex<InputPlacement>,
-    remote_clipboard: &Mutex<Option<Vec<u8>>>,
+    remote_clipboard: &Mutex<Option<String>>,
     input_allowed: bool,
     shutdown: &AtomicBool,
     report: &(dyn Fn(ServerNotice) + Sync),
@@ -1213,11 +1223,11 @@ fn run_input(
             (ClientEvent::ClientDisconnected { client_id }, Some(injector)) => {
                 injector.disconnect(client_id)
             }
-            (ClientEvent::ClipboardText { text, .. }, _) => {
+            (ClientEvent::ClipboardText { client_id, text }, _) => {
                 if let Ok(mut pending) = remote_clipboard.lock() {
                     *pending = Some(text.clone());
                 }
-                if let Err(error) = server.set_clipboard_text(&text) {
+                if let Err(error) = server.relay_clipboard_text(client_id, &text) {
                     report(ServerNotice::Message(format!(
                         "Could not notify other VNC clients about clipboard text: {error}"
                     )));
