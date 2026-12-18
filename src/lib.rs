@@ -20,11 +20,12 @@ pub use topvnc_rfb::{
     Framebuffer, HostWindow, InputStatus, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS,
     MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS, MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT,
     MAX_WINDOW_PREVIEW_WIDTH, Security, ServedDisplays, ServedWindow, ServerInfo, WindowPreview,
-    WindowState, encoding_name, negotiate, negotiate_with_encoding,
+    WindowState, encoding_name, negotiate, negotiate_with_encoding, normalize_text,
+    windows_line_endings,
 };
 use topvnc_rfb::{
-    Decoded, InputState, MessageReader, RectDecoder, ServerMessage, WindowRequest,
-    parse_window_request, window_status_fields,
+    ClipboardChannel, Decoded, InputState, MessageReader, RectDecoder, ServerMessage,
+    WindowRequest, latin1_text, parse_window_request, window_status_fields,
 };
 
 mod listeners;
@@ -38,7 +39,6 @@ mod window_offer;
 pub use window_offer::SourceRequest;
 use window_offer::WindowOffer;
 
-const MAX_CLIENT_CLIPBOARD_BYTES: usize = 1_048_576;
 const SERVER_TILE_SIZE: usize = 64;
 const SERVER_EVENT_QUEUE_CAPACITY: usize = 64;
 const SERVER_SESSION_QUEUE_CAPACITY: usize = 64;
@@ -534,8 +534,9 @@ pub enum ClientEvent {
         dx: i32,
         dy: i32,
     },
-    /// Text copied by a remote client, encoded as RFB Latin-1 bytes.
-    ClipboardText { client_id: u64, text: Vec<u8> },
+    /// Text copied by a remote client, with `\n` line endings. Pass it to
+    /// [`VncServer::relay_clipboard_text`] to share it with other clients.
+    ClipboardText { client_id: u64, text: String },
     /// One client disconnected; release only the input state it owned.
     ClientDisconnected { client_id: u64 },
 }
@@ -624,7 +625,9 @@ pub struct VncServer {
 #[derive(Default)]
 struct ServerClipboard {
     revision: u64,
-    text: Option<Vec<u8>>,
+    text: Option<Arc<str>>,
+    /// The client that sent the text, which needs no copy of it.
+    origin: Option<u64>,
 }
 
 /// Messages delivered to one client's update writer.
@@ -643,6 +646,8 @@ enum SessionInput {
         flags: u32,
         payload: Vec<u8>,
     },
+    /// Answers to the client's clipboard messages, ready to send.
+    Clipboard(Vec<u8>),
     /// The framebuffer or clipboard changed.
     Wake,
     /// The client's reader stopped; the session ends with this error.
@@ -1096,10 +1101,23 @@ impl VncServer {
         }
     }
 
-    /// Send Latin-1 clipboard text to connected clients promptly, including idle clients.
-    /// An empty slice clears the remote clipboard.
-    pub fn set_clipboard_text(&self, text: &[u8]) -> io::Result<()> {
-        if text.len() > MAX_CLIENT_CLIPBOARD_BYTES {
+    /// Send clipboard text to connected clients promptly, including idle
+    /// clients. Clients without Extended Clipboard support receive Latin-1,
+    /// with other characters replaced by `?`. Empty text tells clients that
+    /// the clipboard holds no text.
+    pub fn set_clipboard_text(&self, text: &str) -> io::Result<()> {
+        self.publish_clipboard(text, None)
+    }
+
+    /// Like [`VncServer::set_clipboard_text`], for text that `client_id`
+    /// sent: every other client receives it.
+    pub fn relay_clipboard_text(&self, client_id: u64, text: &str) -> io::Result<()> {
+        self.publish_clipboard(text, Some(client_id))
+    }
+
+    fn publish_clipboard(&self, text: &str, origin: Option<u64>) -> io::Result<()> {
+        let text = normalize_text(text);
+        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(invalid("server clipboard text too large"));
         }
         let mut clipboard = self
@@ -1110,7 +1128,8 @@ impl VncServer {
         if clipboard.revision == 0 {
             clipboard.revision = 1;
         }
-        clipboard.text = Some(text.to_vec());
+        clipboard.text = Some(Arc::from(&*text));
+        clipboard.origin = origin;
         drop(clipboard);
         self.wake_sessions();
         Ok(())
@@ -1319,25 +1338,37 @@ fn update_server_framebuffer_regions(
     Ok(())
 }
 
+fn lock_channel(
+    channel: &Mutex<ClipboardChannel>,
+) -> io::Result<std::sync::MutexGuard<'_, ClipboardChannel>> {
+    channel
+        .lock()
+        .map_err(|_| invalid("clipboard channel lock is poisoned"))
+}
+
 fn send_pending_clipboard(
     stream: &mut (impl Read + Write),
-    clipboard: &Arc<Mutex<ServerClipboard>>,
+    clipboard: &Mutex<ServerClipboard>,
+    channel: &Mutex<ClipboardChannel>,
+    client_id: u64,
     seen_revision: &mut u64,
 ) -> io::Result<()> {
-    let (revision, text) = {
+    let (revision, text, origin) = {
         let clipboard = clipboard
             .lock()
             .map_err(|_| invalid("clipboard lock is poisoned"))?;
-        (clipboard.revision, clipboard.text.clone())
+        (clipboard.revision, clipboard.text.clone(), clipboard.origin)
     };
     if revision == *seen_revision {
         return Ok(());
     }
     *seen_revision = revision;
-    if let Some(text) = text {
-        stream.write_all(&[3, 0, 0, 0])?;
-        stream.write_all(&(text.len() as u32).to_be_bytes())?;
-        stream.write_all(&text)?;
+    if let Some(text) = text
+        && origin != Some(client_id)
+    {
+        let mut message = Vec::new();
+        lock_channel(channel)?.send(&text, false, &mut message)?;
+        stream.write_all(&message)?;
     }
     Ok(())
 }
@@ -1477,6 +1508,7 @@ fn serve_client(
         );
     // The pointer mode last announced to the client, which its reader uses.
     let announced_relative = Arc::new(AtomicBool::new(false));
+    let clipboard = Arc::new(Mutex::new(ClipboardChannel::server()));
     let reader = {
         // The clone shares the socket handle, so interrupt_reads below
         // reaches the read this thread blocks in.
@@ -1489,6 +1521,7 @@ fn serve_client(
             announced_relative: Arc::clone(&announced_relative),
             encodings: ClientEncodings::default(),
             position: None,
+            clipboard: Arc::clone(&clipboard),
         };
         let events = events.clone();
         let thread_setup = shared.thread_setup;
@@ -1511,6 +1544,8 @@ fn serve_client(
     let result = write_client_updates(
         stream,
         shared,
+        client_id,
+        &clipboard,
         &announced_relative,
         &session_receiver,
         &wake_queued,
@@ -1551,6 +1586,9 @@ struct ClientReader {
     /// The last absolute position, where a stale relative event's buttons
     /// are applied.
     position: Option<(u16, u16)>,
+    /// Shared with the writer. Text is decoded here, so it reaches the host
+    /// before the key events that paste it.
+    clipboard: Arc<Mutex<ClipboardChannel>>,
 }
 
 impl ClientReader {
@@ -1708,15 +1746,36 @@ fn read_client_message(
             let mut header = [0; 7];
             stream.read_exact(&mut header)?;
             validate_zero_padding(&header[..3], "invalid ClientCutText padding")?;
-            let len = u32::from_be_bytes(header[3..7].try_into().unwrap()) as usize;
-            if len > MAX_CLIENT_CLIPBOARD_BYTES {
+            let len = i32::from_be_bytes(header[3..7].try_into().unwrap());
+            let extended = len < 0 && state.encodings.extended_clipboard;
+            let limit = if extended {
+                MAX_EXTENDED_CUT_TEXT_BYTES
+            } else {
+                MAX_CLIPBOARD_TEXT_BYTES
+            };
+            let size = len.unsigned_abs() as usize;
+            if (len < 0 && !extended) || size > limit {
                 return Err(invalid("client clipboard text too large"));
             }
-            let mut text = vec![0; len];
-            stream.read_exact(&mut text)?;
-            events
-                .send(ClientEvent::ClipboardText { client_id, text })
-                .map_err(|_| input_closed())?;
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body)?;
+            let text = if extended {
+                let mut answer = Vec::new();
+                let text = lock_channel(&state.clipboard)?.receive(&body, &mut answer)?;
+                if !answer.is_empty() {
+                    session
+                        .send(SessionInput::Clipboard(answer))
+                        .map_err(|_| session_closed())?;
+                }
+                text
+            } else {
+                Some(latin1_text(&body))
+            };
+            if let Some(text) = text {
+                events
+                    .send(ClientEvent::ClipboardText { client_id, text })
+                    .map_err(|_| input_closed())?;
+            }
         }
         CONTINUOUS_UPDATES_MESSAGE => {
             let mut data = [0; 9];
@@ -1757,6 +1816,7 @@ struct ClientEncodings {
     input_status: bool,
     fence: bool,
     continuous_updates: bool,
+    extended_clipboard: bool,
     /// QEMU Pointer Motion Change: the client sends relative motion on request.
     pointer_motion_change: bool,
     /// The client sends extended PointerEvents once acknowledged.
@@ -1785,6 +1845,7 @@ impl ClientEncodings {
                 INPUT_STATUS_ENCODING => result.input_status = true,
                 FENCE_ENCODING => result.fence = true,
                 CONTINUOUS_UPDATES_ENCODING => result.continuous_updates = true,
+                EXTENDED_CLIPBOARD_ENCODING => result.extended_clipboard = true,
                 POINTER_MOTION_CHANGE_ENCODING => result.pointer_motion_change = true,
                 EXTENDED_MOUSE_BUTTONS_ENCODING => result.extended_mouse_buttons = true,
                 level @ tight::QUALITY_LEVEL_0..=-23 => {
@@ -1992,9 +2053,12 @@ fn server_wait_timeout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_client_updates(
     stream: &mut (impl Read + Write),
     session: &SessionShared,
+    client_id: u64,
+    clipboard: &Mutex<ClipboardChannel>,
     announced_relative: &AtomicBool,
     receiver: &std::sync::mpsc::Receiver<SessionInput>,
     wake_queued: &AtomicBool,
@@ -2041,7 +2105,13 @@ fn write_client_updates(
     // Pseudo-encoding rectangles waiting to be sent.
     let mut pseudo: Vec<PseudoRect> = Vec::new();
     loop {
-        send_pending_clipboard(stream, &session.clipboard, &mut clipboard_revision)?;
+        send_pending_clipboard(
+            stream,
+            &session.clipboard,
+            clipboard,
+            client_id,
+            &mut clipboard_revision,
+        )?;
         let (current_generation, width, height) = {
             let fb = shared
                 .lock()
@@ -2310,6 +2380,11 @@ fn write_client_updates(
                 // Announce the pointer mode again: a client that set its
                 // encodings may have reset its own.
                 pointer_mode = None;
+                if advertised.extended_clipboard && !encodings.extended_clipboard {
+                    let mut message = Vec::new();
+                    lock_channel(clipboard)?.announce(&mut message);
+                    stream.write_all(&message)?;
+                }
                 announced_scale = 0;
                 announced_displays = 0;
                 announced_window = None;
@@ -2324,6 +2399,7 @@ fn write_client_updates(
                     announced_continuous = true;
                 }
             }
+            Ok(SessionInput::Clipboard(answer)) => stream.write_all(&answer)?,
             Ok(SessionInput::UpdateRequest(request)) => {
                 // Continuous updates already cover incremental requests.
                 if continuous.is_none() || !request.incremental {
@@ -3327,6 +3403,10 @@ enum ServerControl<'a> {
     },
     /// The server accepts extended PointerEvents.
     ExtendedMouseButtons,
+    /// Latin-1 clipboard text.
+    CutText(&'a [u8]),
+    /// An Extended Clipboard message.
+    ExtendedCutText(&'a [u8]),
 }
 
 /// `started` runs once the FramebufferUpdate header arrives, before any
@@ -3410,8 +3490,10 @@ fn read_update_inner(
                 pending.apply_ready(false, pool, &mut apply)?;
             }
             ServerMessage::UpdateEnd => return pending.apply_ready(true, pool, &mut apply),
-            // Bell and server clipboard text are not used yet.
-            ServerMessage::Bell | ServerMessage::CutText(_) => {}
+            // The bell is not used yet.
+            ServerMessage::Bell => {}
+            ServerMessage::CutText(text) => control(ServerControl::CutText(text))?,
+            ServerMessage::ExtendedCutText(body) => control(ServerControl::ExtendedCutText(body))?,
             ServerMessage::EndOfContinuousUpdates => {
                 control(ServerControl::EndOfContinuousUpdates)?
             }
@@ -3455,6 +3537,8 @@ struct WriterState {
     input: InputState,
     /// The messages of one call, reused.
     out: Vec<u8>,
+    /// Takes text the host copied.
+    on_clipboard: Option<Box<dyn Fn(String) + Send>>,
 }
 
 impl WriterState {
@@ -3470,6 +3554,23 @@ impl WriterState {
         }
         self.stream.write_all(&self.out)
     }
+
+    /// Let `receive` handle a clipboard message from the server, send its
+    /// answer, and pass on the text it returns.
+    fn clipboard(
+        &mut self,
+        receive: impl FnOnce(&mut InputState, &mut Vec<u8>) -> io::Result<Option<String>>,
+    ) -> io::Result<()> {
+        let mut text = None;
+        self.write(|input, out| {
+            text = receive(input, out)?;
+            Ok(())
+        })?;
+        if let (Some(text), Some(deliver)) = (text, &self.on_clipboard) {
+            deliver(text);
+        }
+        Ok(())
+    }
 }
 
 impl InputWriter {
@@ -3478,6 +3579,7 @@ impl InputWriter {
             stream: stream.into(),
             input: InputState::new(encodings),
             out: Vec::new(),
+            on_clipboard: None,
         })))
     }
 
@@ -3606,6 +3708,32 @@ impl InputWriter {
             input.key(keysym, down, out);
             Ok(())
         })
+    }
+
+    /// Call `deliver` with text copied on the host. It runs on the thread
+    /// that reads updates and must not block or use this writer.
+    pub fn on_clipboard(&self, deliver: impl Fn(String) + Send + 'static) -> io::Result<()> {
+        self.state()?.on_clipboard = Some(Box::new(deliver));
+        Ok(())
+    }
+
+    /// Share clipboard text with the host (the default), or neither send
+    /// nor accept any.
+    pub fn set_clipboard_shared(&self, shared: bool) -> io::Result<()> {
+        self.state()?.input.set_clipboard_shared(shared);
+        Ok(())
+    }
+
+    /// The viewer's clipboard holds `text`: send it unless the host already
+    /// has it. Returns `false` when it cannot be sent, being too long or
+    /// having characters that a host limited to Latin-1 cannot receive.
+    pub fn send_clipboard(&self, text: &str) -> io::Result<bool> {
+        let mut sent = true;
+        self.state()?.write(|input, out| {
+            sent = input.send_clipboard(text, out)?;
+            Ok(())
+        })?;
+        Ok(sent)
     }
 
     fn enable_continuous_updates(&self, enable: bool, width: u16, height: u16) -> io::Result<()> {
@@ -3949,6 +4077,12 @@ impl Session {
                     writer.server_extended_buttons();
                     Ok(())
                 }
+                ServerControl::CutText(text) => writer
+                    .state()?
+                    .clipboard(|input, _| Ok(input.server_cut_text(text))),
+                ServerControl::ExtendedCutText(body) => writer
+                    .state()?
+                    .clipboard(|input, out| input.server_extended_cut_text(body, out)),
             },
             |x, y, w, h, bytes| {
                 if bytes.is_empty() {
@@ -3962,6 +4096,9 @@ impl Session {
             .continuous_updates
             .store(self.continuous, Ordering::Relaxed);
         result?;
+        writer
+            .state()?
+            .write(|input, out| input.update_finished(out))?;
         let (new_width, new_height) = dimensions.get();
         if (new_width, new_height) != (width, height) {
             self.info.width = new_width;
@@ -4085,6 +4222,7 @@ mod tests {
             announced_relative: Arc::new(AtomicBool::new(false)),
             encodings: ClientEncodings::default(),
             position: None,
+            clipboard: Arc::new(Mutex::new(ClipboardChannel::server())),
         }
     }
 
@@ -4523,11 +4661,30 @@ mod tests {
     fn server_clipboard_uses_server_cut_text_wire_message() {
         let clipboard = Arc::new(Mutex::new(ServerClipboard {
             revision: 1,
-            text: Some(vec![b'h', 0xe9]),
+            text: Some("h\u{e9}".into()),
+            origin: Some(8),
         }));
+        let channel = Mutex::new(ClipboardChannel::server());
         let (mut server_stream, mut client_stream) = tcp_pair();
         let mut seen_revision = 0;
-        send_pending_clipboard(&mut server_stream, &clipboard, &mut seen_revision).unwrap();
+        // The client the text came from is skipped.
+        send_pending_clipboard(
+            &mut server_stream,
+            &clipboard,
+            &channel,
+            8,
+            &mut seen_revision,
+        )
+        .unwrap();
+        assert_eq!(std::mem::take(&mut seen_revision), 1);
+        send_pending_clipboard(
+            &mut server_stream,
+            &clipboard,
+            &channel,
+            7,
+            &mut seen_revision,
+        )
+        .unwrap();
         let mut message = [0; 10];
         client_stream.read_exact(&mut message).unwrap();
         assert_eq!(message, [3, 0, 0, 0, 0, 0, 0, 2, b'h', 0xe9]);
@@ -4545,7 +4702,7 @@ mod tests {
             },
         )
         .unwrap();
-        let oversized = vec![b'x'; MAX_CLIENT_CLIPBOARD_BYTES + 1];
+        let oversized = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
         assert_eq!(
             server.set_clipboard_text(&oversized).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -4556,10 +4713,108 @@ mod tests {
             assert!(clipboard.text.is_none());
         }
 
-        server.set_clipboard_text(&[]).unwrap();
+        server.set_clipboard_text("").unwrap();
         let clipboard = server.clipboard.lock().unwrap();
         assert_eq!(clipboard.revision, 1);
-        assert_eq!(clipboard.text.as_deref(), Some([].as_slice()));
+        assert_eq!(clipboard.text.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn clipboard_text_crosses_between_viewers_and_the_host() {
+        const THAI: &str = "สวัสดี 😀\nline two";
+        let server = Arc::new(
+            VncServer::bind(
+                "127.0.0.1:0",
+                Framebuffer::new(64, 64).unwrap(),
+                ServerConfig {
+                    allow_insecure: true,
+                    ..ServerConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+        server.set_clipboard_text("from before").unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let runner = Arc::clone(&server);
+        let server_thread = std::thread::spawn(move || runner.run());
+        let viewer = || {
+            let mut session =
+                Session::connect_with_encoding(&address, true, Encoding::Zlib, || unreachable!())
+                    .unwrap();
+            let writer = session.writer();
+            let (sender, received) = std::sync::mpsc::channel();
+            writer
+                .on_clipboard(move |text| sender.send(text).unwrap())
+                .unwrap();
+            let mut framebuffer = Framebuffer::new(64, 64).unwrap();
+            let mut scratch = Vec::new();
+            writer.request_update(false, 64, 64).unwrap();
+            session.read_update(&mut framebuffer, &mut scratch).unwrap();
+            // Announcements arrive in order: a fenced update is enough.
+            writer.request_update(false, 64, 64).unwrap();
+            session.read_update(&mut framebuffer, &mut scratch).unwrap();
+            let reader = std::thread::spawn(move || {
+                // Empty updates keep arriving until the session shuts down.
+                while writer_request(&session.writer()).is_ok()
+                    && session.read_update(&mut framebuffer, &mut scratch).is_ok()
+                {}
+            });
+            (writer, received, reader)
+        };
+        fn writer_request(writer: &InputWriter) -> io::Result<()> {
+            writer.request_update(true, 64, 64)
+        }
+        let (first, first_received, first_reader) = viewer();
+        let (second, second_received, second_reader) = viewer();
+        let wait = Duration::from_secs(5);
+
+        // The text reaches the host before the key that pastes it.
+        assert!(first.send_clipboard(THAI).unwrap());
+        first.key(0x76, true).unwrap();
+        let ClientEvent::ClipboardText { client_id, text } =
+            server.recv_event_timeout(wait).unwrap()
+        else {
+            panic!("the clipboard text did not arrive first");
+        };
+        assert_eq!(text, THAI);
+        assert!(matches!(
+            server.recv_event_timeout(wait).unwrap(),
+            ClientEvent::Key { keysym: 0x76, .. }
+        ));
+        server.relay_clipboard_text(client_id, &text).unwrap();
+        assert_eq!(second_received.recv_timeout(wait).unwrap(), THAI);
+
+        server.set_clipboard_text("จากโฮสต์").unwrap();
+        // The first text the sender of the relayed one gets is this one.
+        assert_eq!(first_received.recv_timeout(wait).unwrap(), "จากโฮสต์");
+        assert_eq!(second_received.recv_timeout(wait).unwrap(), "จากโฮสต์");
+
+        first.shutdown().unwrap();
+        second.shutdown().unwrap();
+        first_reader.join().unwrap();
+        second_reader.join().unwrap();
+        server.stop();
+        server_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn extended_clipboard_messages_need_the_encoding() {
+        let framebuffer = Arc::new(Mutex::new(ServerFramebuffer::new(
+            Framebuffer::new(1, 1).unwrap(),
+        )));
+        let shared = session_shared(&framebuffer);
+        let (session, _answers) = std::sync::mpsc::sync_channel(4);
+        let (events, _received) = std::sync::mpsc::sync_channel(4);
+        let mut reader = client_reader(&shared, 1);
+        let message = [6, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 4, 0, 0, 0];
+        let read = |reader: &mut ClientReader, message: &[u8]| {
+            read_client_message(&mut &message[..], &session, &events, reader)
+        };
+        assert!(read(&mut reader, &message).is_err());
+        reader.encodings.extended_clipboard = true;
+        read(&mut reader, &message).unwrap();
+        // i32::MIN is far over the limit.
+        assert!(read(&mut reader, &[6, 0, 0, 0, 0x80, 0, 0, 0]).is_err());
     }
 
     #[test]
@@ -4607,7 +4862,7 @@ mod tests {
             ])
             .unwrap();
 
-        server.set_clipboard_text(&[b'h', 0xe9]).unwrap();
+        server.set_clipboard_text("h\u{e9}").unwrap();
         let mut clipboard_header = [0; 8];
         client.read_exact(&mut clipboard_header).unwrap();
         assert_eq!(clipboard_header, [3, 0, 0, 0, 0, 0, 0, 2]);
@@ -5950,7 +6205,7 @@ mod tests {
             events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             ClientEvent::ClipboardText {
                 client_id: 44,
-                text: vec![b'h', 0xe9, b'!']
+                text: "h\u{e9}!".into()
             }
         );
         drop(client);
@@ -7019,6 +7274,7 @@ mod tests {
                 WINDOW_PREVIEW_ENCODING,
                 CAPTURE_STATUS_ENCODING,
                 INPUT_STATUS_ENCODING,
+                EXTENDED_CLIPBOARD_ENCODING,
                 POINTER_MOTION_CHANGE_ENCODING,
                 EXTENDED_MOUSE_BUTTONS_ENCODING,
             ],

@@ -14,6 +14,7 @@ import { View } from "./view.mjs";
 import { createMobileControls } from "./mobile-controls.mjs";
 import { createModals } from "./modal.mjs";
 import { lockSystemKeys } from "./system-keys.mjs";
+import { createClipboard } from "./clipboard.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const home = $("#home");
@@ -38,6 +39,9 @@ const menu = $("#menu");
 const keyboard = $("#keyboard");
 const zoomShortcuts = $("#zoom-shortcuts");
 const windowsKey = $("#windows-key");
+const shareClipboard = $("#share-clipboard");
+const sendClipboard = $("#send-clipboard");
+const clipboardNote = $("#clipboard-note");
 
 const BUTTON = { left: 1, middle: 2, right: 4, wheelUp: 8, wheelDown: 16, wheelLeft: 32, wheelRight: 64, back: 128, forward: 256 };
 // KeyboardEvent.buttons bits, in order: left, right, middle, back, forward.
@@ -64,6 +68,7 @@ try {
 }
 zoomShortcuts.checked = preference("zoomShortcuts", "true") === "true";
 windowsKey.checked = preference("windowsKey", "true") === "true";
+shareClipboard.checked = preference("shareClipboard", "true") === "true";
 
 let pending; // A scanned invite and a new browser key, kept in memory until verified.
 let state = "idle"; // idle | connecting | password | connected
@@ -258,6 +263,8 @@ function readInvite() {
 }
 
 function clearViewer() {
+  clipboard.reset();
+  clipboardNote.textContent = "";
   frame = { width: 0, height: 0 };
   oversized = relativePointer = false;
   wheelX = wheelY = 0;
@@ -363,6 +370,8 @@ async function onSessionMessage(message, active = () => true) {
       passwordInput.value = "";
       showViewer(true);
       report(`Connected to ${message.name || "the host"}.`);
+      if (!shareClipboard.checked) input({ kind: "clipboardShared", shared: false });
+      if (document.hasFocus()) clipboard.focused();
       break;
     case "resized":
       frame = { width: message.width, height: message.height };
@@ -394,6 +403,13 @@ async function onSessionMessage(message, active = () => true) {
     case "inputStatus":
       showHostStatus({ input: message.status });
       report(message.status === 0 ? "The host accepts remote input again." : inputStatusText(message.status));
+      break;
+    case "clipboard":
+      clipboard.received(message.text);
+      break;
+    case "clipboardRefused":
+      clipboardNote.textContent = "The copied text was not sent: it is longer than 1 MiB, or this host accepts only Latin-1 text.";
+      report(clipboardNote.textContent);
       break;
     case "stats": {
       const rtt = message.rtt >= 0 ? ` · RTT ${message.rtt.toFixed(0)} ms` : "";
@@ -705,6 +721,41 @@ function tapKeysym(keysym) {
   releaseLatched();
 }
 
+// ---- Clipboard ------------------------------------------------------------------
+
+const clipboard = createClipboard({
+  key: ({ code, down }) => input({ kind: "code", code, down }),
+  send: (text) => input({ kind: "clipboard", text }),
+  enabled: () => state === "connected" && shareClipboard.checked,
+  clipboard: navigator.clipboard,
+  permissions: navigator.permissions,
+});
+window.addEventListener("paste", (event) => {
+  if (clipboard.pasted(event.clipboardData?.getData("text/plain") ?? "")) event.preventDefault();
+});
+window.addEventListener("focus", () => clipboard.focused());
+// Some browsers accept the host's text only right after a tap or key.
+for (const type of ["pointerup", "keydown"]) window.addEventListener(type, () => clipboard.activated(), { capture: true });
+shareClipboard.addEventListener("change", () => {
+  remember("shareClipboard", shareClipboard.checked);
+  sendClipboard.disabled = !shareClipboard.checked;
+  clipboardNote.textContent = "";
+  clipboard.reset();
+  input({ kind: "clipboardShared", shared: shareClipboard.checked });
+  clipboard.focused();
+});
+sendClipboard.disabled = !shareClipboard.checked;
+sendClipboard.addEventListener("click", async () => {
+  try {
+    clipboardNote.textContent = "";
+    const text = await clipboard.sendNow();
+    // A refusal by the host is reported when it arrives.
+    clipboardNote.textContent ||= text ? "Sent. Paste it on the host." : "The clipboard holds no text.";
+  } catch {
+    clipboardNote.textContent = "This browser did not allow reading the clipboard.";
+  }
+});
+
 const physicalKeys = new Set();
 const MODIFIER_CODES = /^(Shift|Control|Alt|Meta|OS)(Left|Right)$/;
 
@@ -713,17 +764,16 @@ window.addEventListener("keydown", (event) => {
   // Hardware keyboards report physical keys; text input methods use the
   // on-screen keyboard field instead.
   if (event.isComposing || !event.code || event.code === "Unidentified") return;
-  event.preventDefault();
-  if (!physicalKeys.has(event.code) && physicalKeys.size >= 32) return;
+  if (!physicalKeys.has(event.code) && physicalKeys.size >= 32) return event.preventDefault();
   if (!physicalKeys.has(event.code) && !MODIFIER_CODES.test(event.code)) mobile.beginPhysical(event.code);
   physicalKeys.add(event.code);
-  input({ kind: "code", code: event.code, down: true });
+  if (!clipboard.key({ code: event.code, down: true }, event)) event.preventDefault();
 });
 
 window.addEventListener("keyup", (event) => {
   if (state !== "connected" || !physicalKeys.delete(event.code)) return;
   event.preventDefault();
-  input({ kind: "code", code: event.code, down: false });
+  clipboard.key({ code: event.code, down: false }, event);
   mobile.endPhysical(event.code);
   if (!MODIFIER_CODES.test(event.code)) releaseLatched();
 });
@@ -911,6 +961,7 @@ function resetInput() {
   mobile?.release();
   nativeText.cancel();
   physicalKeys.clear();
+  clipboard.releaseKeys();
   gestures.cancel();
   buttons = 0;
   if (document.pointerLockElement) document.exitPointerLock();

@@ -33,6 +33,7 @@ mod windows_server;
 #[cfg(windows)]
 mod windows_service;
 
+mod clipboard_sync;
 mod helpers;
 mod host_service;
 mod settings;
@@ -2322,6 +2323,7 @@ fn run_session_inner(
     // A left press that began on the overlay; its release stays local.
     let mut ui_captured_mouse = false;
     let mut focused = window.has_focus();
+    let clipboard = clipboard_sync::ClipboardSync::start(&writer, config.clipboard, focused)?;
     let mut locked = false;
     // A minimized or fully covered window draws nothing until it is shown.
     let mut occluded = false;
@@ -2466,6 +2468,7 @@ fn run_session_inner(
                         }
                         WindowEvent::Focused(now_focused) => {
                             focused = now_focused;
+                            clipboard.set_focused(focused);
                             if !focused {
                                 // Keys and buttons held when focus leaves would
                                 // otherwise stay down on the remote desktop.
@@ -2776,6 +2779,16 @@ fn run_session_inner(
                                     } else if ui::LIVE_DEBUG.contains(x, y) {
                                         config.debug = !config.debug;
                                         title_changed = true;
+                                    } else if ui::LIVE_CLIPBOARD.contains(x, y) {
+                                        config.clipboard = !config.clipboard;
+                                        clipboard.set_shared(config.clipboard);
+                                        if let Err(error) =
+                                            settings::save_clipboard(config.clipboard)
+                                        {
+                                            eprintln!(
+                                                "Could not remember the clipboard setting: {error}"
+                                            );
+                                        }
                                     } else if ui::DISCONNECT.contains(x, y) {
                                         return Ok(None);
                                     }

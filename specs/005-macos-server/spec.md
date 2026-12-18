@@ -48,7 +48,7 @@ Out of scope: Apple Remote Desktop authentication, capturing or unlocking the lo
   - Unicode fallback characters are posted with `CGEventKeyboardSetUnicodeString`.
   - Disconnecting a viewer releases only that viewer's keys and buttons, and shutdown releases everything still held.
 - **Clipboard.**
-  - The host polls `NSPasteboard.generalPasteboard` change count. New local plain text (`public.utf8-plain-text`) is published to viewers as Latin-1.
+  - The host polls `NSPasteboard.generalPasteboard` change count. New local plain text (`public.utf8-plain-text`) is published to viewers, as Unicode where they support it ([spec 028](../028-clipboard-sharing/spec.md)).
   - Viewer clipboard text is written to the pasteboard as a string, and the resulting change count is recorded so the text is not echoed back.
 - **Port conflict.** If binding fails because the address is in use, the error says that macOS Screen Sharing or Remote Management may already be listening on port 5900 and suggests another port.
 
@@ -60,7 +60,7 @@ Out of scope: Apple Remote Desktop authentication, capturing or unlocking the lo
 
 ## Limitations
 
-- **Protocol and security:** RFB 3.8, Raw and Tight encodings (spec 006), standard VNC authentication, no TCP encryption, and Latin-1 clipboard limits are inherited from spec 004.
+- **Protocol and security:** RFB 3.8, Raw and Tight encodings (spec 006), standard VNC authentication, no TCP encryption, and clipboard limits are inherited from spec 004.
 - **Bandwidth:** serving native pixels on Retina displays means large updates. A 5K display is 5120×2880, so a full Raw update is about 59 MB at 32 bits per pixel; Tight with JPEG (spec 006) reduces this, but the pixel count still scales encoding time and bandwidth.
 - **Login and lock screen:** a user process cannot capture or drive the login window. While the Mac is locked, viewers keep the last image, and the screen cannot be unlocked through this server.
 - **macOS prompts:** newer macOS versions show a recording indicator and may periodically ask the user to confirm Screen Recording access. The server cannot suppress either.

@@ -167,6 +167,24 @@ impl Connection {
         self.inner.type_text(text).map_err(error)
     }
 
+    #[wasm_bindgen(js_name = setClipboardShared)]
+    pub fn set_clipboard_shared(&mut self, shared: bool) {
+        self.inner.set_clipboard_shared(shared);
+    }
+
+    /// Send the browser's clipboard text; returns `false` when the host
+    /// cannot receive it.
+    #[wasm_bindgen(js_name = sendClipboard)]
+    pub fn send_clipboard(&mut self, text: &str) -> JsResult<bool> {
+        self.inner.send_clipboard(text).map_err(error)
+    }
+
+    /// Text copied on the host, for the browser's clipboard, if any.
+    #[wasm_bindgen(js_name = takeClipboard)]
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.inner.take_clipboard()
+    }
+
     #[wasm_bindgen(js_name = releaseAll)]
     pub fn release_all(&mut self) -> JsResult<()> {
         self.inner.release_all().map_err(error)

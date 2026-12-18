@@ -11,11 +11,11 @@ use crate::host_windows::{
 };
 use crate::protocol::{
     CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING,
-    EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_MESSAGE, INPUT_STATUS_ENCODING, MAX_FENCE_PAYLOAD,
-    MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
-    MAX_WINDOW_PREVIEW_BYTES, POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING,
-    SERVE_SCALE_ENCODING, SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, WINDOW_PREVIEW_ENCODING,
-    ZLIB_ENCODING,
+    EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_MESSAGE, INPUT_STATUS_ENCODING,
+    MAX_EXTENDED_CUT_TEXT_BYTES, MAX_FENCE_PAYLOAD, MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS,
+    MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES, MAX_WINDOW_PREVIEW_BYTES,
+    POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
+    SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, WINDOW_PREVIEW_ENCODING, ZLIB_ENCODING,
 };
 use crate::{
     CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview,
@@ -88,6 +88,9 @@ pub enum ServerMessage<'a> {
     Bell,
     /// Server clipboard text, Latin-1, at most 1 MiB.
     CutText(&'a [u8]),
+    /// An Extended Clipboard message after its length, for
+    /// [`crate::ClipboardChannel::receive`].
+    ExtendedCutText(&'a [u8]),
     /// The server supports continuous updates, or stopped sending them.
     EndOfContinuousUpdates,
     Fence {
@@ -130,6 +133,7 @@ enum Parsed {
     },
     Bell,
     CutText(Range<usize>),
+    ExtendedCutText(Range<usize>),
     EndOfContinuousUpdates,
     Fence {
         flags: u32,
@@ -162,7 +166,8 @@ fn zlib_limit(length: usize) -> usize {
 fn unit_limit(pixels: usize) -> usize {
     let rect = RECT_HEADER_BYTES + 4 + zlib_limit(pixels * 4);
     let tight = RECT_HEADER_BYTES + 3 + 256 * 3 + 3 + tight::MAX_COMPACT_LENGTH;
-    rect.max(tight).max(8 + MAX_SERVER_CUT_TEXT_BYTES)
+    rect.max(tight)
+        .max(8 + MAX_SERVER_CUT_TEXT_BYTES.max(MAX_EXTENDED_CUT_TEXT_BYTES))
 }
 
 /// The window list rectangle with this header. Its length is checked before
@@ -442,6 +447,9 @@ impl MessageReader {
                 }),
                 Parsed::Bell => ServerMessage::Bell,
                 Parsed::CutText(text) => ServerMessage::CutText(&self.buffer[slice(text)]),
+                Parsed::ExtendedCutText(body) => {
+                    ServerMessage::ExtendedCutText(&self.buffer[slice(body)])
+                }
                 Parsed::EndOfContinuousUpdates => ServerMessage::EndOfContinuousUpdates,
                 Parsed::Fence { flags, payload } => ServerMessage::Fence {
                     flags,
@@ -479,7 +487,15 @@ impl MessageReader {
                         if data.len() < 8 {
                             return Ok(Step::Need(8));
                         }
-                        let length = be32(&data[4..8]) as usize;
+                        let length = be32(&data[4..8]) as i32;
+                        if length < 0 {
+                            let length = length.unsigned_abs() as usize;
+                            if length > MAX_EXTENDED_CUT_TEXT_BYTES {
+                                return Err(invalid("extended clipboard message is too large"));
+                            }
+                            return need(8 + length, &|| Parsed::ExtendedCutText(8..8 + length));
+                        }
+                        let length = length as usize;
                         if length > MAX_SERVER_CUT_TEXT_BYTES {
                             return Err(invalid("server clipboard text is too large"));
                         }

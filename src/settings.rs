@@ -85,6 +85,11 @@ pub fn load(config: &mut Config) {
     {
         config.windows_key = enabled;
     }
+    if let Ok(saved) = fs::read_to_string(dir.join("clipboard"))
+        && let Ok(shared) = saved.trim().parse()
+    {
+        config.clipboard = shared;
+    }
     if let Ok(saved) = fs::read_to_string(dir.join("apps-view"))
         && let Some(view) = crate::window_picker::View::from_name(saved.trim())
     {
@@ -178,6 +183,10 @@ pub fn save_zoom_shortcuts(enabled: bool) -> io::Result<()> {
 
 pub fn save_windows_key(enabled: bool) -> io::Result<()> {
     save_switch("windows-key", enabled)
+}
+
+pub fn save_clipboard(shared: bool) -> io::Result<()> {
+    save_switch("clipboard", shared)
 }
 
 /// Remember whether the APPS tab lists the host's windows or shows cards.

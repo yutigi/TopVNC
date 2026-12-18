@@ -1497,25 +1497,6 @@ pub fn absolute_mouse_coordinate(pixel: i32, origin: i32, extent: i32) -> i32 {
     ((offset * 2 + 1) * 65_536 / (i64::from(extent) * 2)).clamp(0, 65_535) as i32
 }
 
-pub fn latin1_to_string(text: &[u8]) -> String {
-    text.iter().map(|byte| char::from(*byte)).collect()
-}
-
-pub fn latin1_to_utf16(text: &[u8]) -> Vec<u16> {
-    text.iter()
-        .map(|byte| char::from(*byte) as u16)
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-/// RFB clipboard text is Latin-1; other characters become `?`.
-pub fn latin1_from_unicode(text: &str) -> Vec<u8> {
-    text.chars()
-        .take(MAX_CLIPBOARD_CHARS)
-        .map(|character| u8::try_from(u32::from(character)).unwrap_or(b'?'))
-        .collect()
-}
-
 pub fn validate_capture_dimensions(width: u16, height: u16) -> Result<(), &'static str> {
     let pixels = usize::from(width)
         .checked_mul(usize::from(height))
@@ -2514,16 +2495,6 @@ mod tests {
         assert_ne!(windows_key_identity(0xff8d), windows_key_identity(0xff0d));
         assert_ne!(windows_key_identity(0xff96), windows_key_identity(0xff51));
         assert_eq!(keysym_to_virtual_key(0xfe03), keysym_to_virtual_key(0xffea));
-    }
-
-    #[test]
-    fn clipboard_latin1_is_converted_to_terminated_utf16() {
-        assert_eq!(
-            latin1_to_utf16(&[b'h', 0xe9, b'!']),
-            [b'h' as u16, 0xe9, b'!' as u16, 0]
-        );
-        assert_eq!(latin1_to_utf16(&[]), [0]);
-        assert_eq!(latin1_from_unicode("hé😀"), [b'h', 0xe9, b'?']);
     }
 
     #[test]
@@ -4073,14 +4044,5 @@ mod tests {
             slot.publish(7, FrameDamage::Full);
             assert_eq!(consumer.join().unwrap(), Some((7, FrameDamage::Full)));
         });
-    }
-
-    #[test]
-    fn latin1_clipboard_text_becomes_a_string() {
-        assert_eq!(latin1_to_string(&[b'h', 0xe9, b'\n', 0xff]), "hé\nÿ");
-        assert_eq!(
-            latin1_from_unicode(&latin1_to_string(&[0xa9, b'x'])),
-            [0xa9, b'x']
-        );
     }
 }

@@ -47,6 +47,16 @@ pub const MAX_FRAMEBUFFER_PIXELS: usize = 33_554_432;
 pub const MAX_NAME_BYTES: usize = 4096;
 /// The largest server clipboard text a client accepts.
 pub const MAX_SERVER_CUT_TEXT_BYTES: usize = 1_048_576;
+/// The longest clipboard text either side sends or accepts, in UTF-8 bytes.
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1_048_576;
+/// The largest Extended Clipboard message either side accepts: its flags and
+/// text that does not compress.
+pub const MAX_EXTENDED_CUT_TEXT_BYTES: usize = 4 + MAX_CLIPBOARD_TEXT_BYTES + 65_536;
+pub const SERVER_CUT_TEXT_MESSAGE: u8 = 3;
+pub const CLIENT_CUT_TEXT_MESSAGE: u8 = 6;
+/// Pseudo-encoding (Extended Clipboard): clipboard text as UTF-8, in CutText
+/// messages with a negative length.
+pub const EXTENDED_CLIPBOARD_ENCODING: i32 = 0xc0a1_e5ce_u32 as i32;
 pub const DESKTOP_SIZE_ENCODING: i32 = -223;
 /// Pseudo-encoding: the client understands Fence messages.
 pub const FENCE_ENCODING: i32 = -312;

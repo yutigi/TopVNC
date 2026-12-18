@@ -21,6 +21,7 @@ export const EVENT = {
   OVERSIZE: 1 << 9,
   CAPTURE_STATUS: 1 << 10,
   INPUT_STATUS: 1 << 11,
+  CLIPBOARD: 1 << 12,
 };
 
 // A link this far behind is not usable for interactive control.
@@ -159,6 +160,10 @@ export function createSession(post) {
     }
     if (events & EVENT.CAPTURE_STATUS) post({ type: "captureStatus", status: current.connection.captureStatus() });
     if (events & EVENT.INPUT_STATUS) post({ type: "inputStatus", status: current.connection.inputStatus() });
+    if (events & EVENT.CLIPBOARD) {
+      const text = current.connection.takeClipboard();
+      if (text !== undefined) post({ type: "clipboard", text });
+    }
     if (events & EVENT.BELL) post({ type: "bell" });
     if (events & EVENT.FRAME && !current.renderPending) {
       current.renderPending = true;
@@ -217,6 +222,7 @@ export function createSession(post) {
       };
       current.input = createInput(connection, socket, {
         send: () => sendAll(current),
+        clipboardRefused: () => post({ type: "clipboardRefused" }),
         fail: (error) => session === current && close(4006, "The viewer failed.", String(error)),
       });
     } catch (error) {

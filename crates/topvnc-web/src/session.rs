@@ -42,6 +42,8 @@ pub const EVENT_CAPTURE_STATUS: u32 = 1 << 10;
 /// The host does or no longer rejects the input it injects; see
 /// [`ClientSession::input_status`].
 pub const EVENT_INPUT_STATUS: u32 = 1 << 11;
+/// The host copied text; see [`ClientSession::take_clipboard`].
+pub const EVENT_CLIPBOARD: u32 = 1 << 12;
 
 /// The largest framebuffer the browser shows: two 4K displays side by side,
 /// 64 MiB as RGBA, and the canvas area iOS Safari allows. A host serving more
@@ -79,6 +81,8 @@ struct Running {
     oversize: bool,
     /// A smaller size was asked for since the size last changed.
     fit_requested: bool,
+    /// The latest text the host copied, until the page takes it.
+    clipboard: Option<String>,
 }
 
 /// Whether the browser shows a framebuffer of this size.
@@ -288,6 +292,7 @@ impl ClientSession {
         self.phase = Phase::Running(Box::new(Running {
             oversize,
             fit_requested: false,
+            clipboard: None,
             update_size: (info.width, info.height),
             input: InputState::new(self.encoding.advertised()),
             reader,
@@ -383,6 +388,7 @@ impl ClientSession {
                     }
                 }
                 ServerMessage::UpdateEnd => {
+                    running.input.update_finished(out)?;
                     self.frames += 1;
                     // The update's capabilities are known by now.
                     running.ask_to_fit(out)?;
@@ -397,8 +403,18 @@ impl ClientSession {
                     }
                 }
                 ServerMessage::Bell => events |= EVENT_BELL,
-                // Clipboard sharing is not implemented in the browser yet.
-                ServerMessage::CutText(_) => {}
+                ServerMessage::CutText(text) => {
+                    if let Some(text) = running.input.server_cut_text(text) {
+                        running.clipboard = Some(text);
+                        events |= EVENT_CLIPBOARD;
+                    }
+                }
+                ServerMessage::ExtendedCutText(body) => {
+                    if let Some(text) = running.input.server_extended_cut_text(body, out)? {
+                        running.clipboard = Some(text);
+                        events |= EVENT_CLIPBOARD;
+                    }
+                }
                 ServerMessage::EndOfContinuousUpdates => {
                     let (width, height) = running.request_size();
                     if running.continuous {
@@ -469,6 +485,33 @@ impl ClientSession {
         self.plaintext = out;
         result?;
         self.flush()
+    }
+
+    /// Share clipboard text with the host (the default), or neither send
+    /// nor accept any.
+    pub fn set_clipboard_shared(&mut self, shared: bool) {
+        if let Some(running) = self.running() {
+            running.input.set_clipboard_shared(shared);
+            running.clipboard = None;
+        }
+    }
+
+    /// Send `text` from the browser's clipboard, unless the host already has
+    /// it. Returns `false` when it cannot be sent, being too long or having
+    /// characters that a host limited to Latin-1 cannot receive.
+    pub fn send_clipboard(&mut self, text: &str) -> io::Result<bool> {
+        let mut sent = true;
+        self.input(|running, out| {
+            sent = running.input.send_clipboard(text, out)?;
+            Ok(())
+        })?;
+        Ok(sent)
+    }
+
+    /// The text the host copied since the last call, for the browser's
+    /// clipboard.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.running()?.clipboard.take()
     }
 
     /// Pointer input is dropped while nothing is drawn: the page has no

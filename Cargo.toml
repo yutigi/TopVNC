@@ -48,6 +48,11 @@ windows = { version = "0.62.2", features = ["Foundation", "Graphics_Capture", "G
 # Tests paint windows of their own.
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_SystemInformation"] }
 
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+# The viewer's clipboard, on X11 and on Wayland compositors that offer data
+# control.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 dispatch2 = "0.3"
