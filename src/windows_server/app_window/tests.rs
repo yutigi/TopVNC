@@ -303,9 +303,7 @@ fn compare_desktop_and_window_capture_colors() {
         .0
     };
     let desktop = capture(CaptureBackend::Duplication);
-    let monitor = capture(CaptureBackend::Graphics);
     let screen = desktop.area();
-    assert_eq!(monitor.area(), screen);
     let (width, height) = area_size(screen);
     let stride = width as usize;
     assert!(
@@ -317,6 +315,7 @@ fn compare_desktop_and_window_capture_colors() {
         .into_iter()
         .find(|output| output.area.rect == screen)
         .unwrap();
+    let hdr10 = output.is_hdr10();
     if let Ok(output) = output.output.cast::<IDXGIOutput6>()
         && let Ok(mode) = unsafe { output.GetDesc1() }
     {
@@ -325,6 +324,15 @@ fn compare_desktop_and_window_capture_colors() {
             width, height, mode.BitsPerColor, mode.ColorSpace
         );
     }
+    // On an HDR10 display this exercises the same automatic choice as the
+    // interactive host. On SDR we already have the default capture above.
+    let monitor = capture(if hdr10 {
+        CaptureBackend::Automatic
+    } else {
+        CaptureBackend::Graphics
+    });
+    assert_eq!(monitor.area(), screen);
+    assert!(monitor.uses_graphics_capture);
     let windows = WindowThread::start();
     let colors = [0x10_10_10, 0x40_40_40, 0x80_80_80, 0xe0_e0_e0, 0x26_71_b8];
     let patches = colors
@@ -393,12 +401,9 @@ fn compare_desktop_and_window_capture_colors() {
         println!(
             "paint #{expected:06x}, app capture #{window:06x}, monitor capture #{monitor:06x}, Desktop Duplication #{desktop:06x}"
         );
-        match_all &= desktop == window && monitor == window && window == expected;
+        match_all &= monitor == window && window == expected && (hdr10 || desktop == window);
     }
-    assert!(
-        match_all,
-        "at least one Windows capture path changed a test color"
-    );
+    assert!(match_all, "the expected capture path changed a test color");
 }
 
 #[test]

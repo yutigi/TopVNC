@@ -44,16 +44,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
-    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+    DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput6, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -432,6 +432,7 @@ const GRAPHICS_CAPTURE_FLAG: &str = "--graphics-capture";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureBackend {
+    Automatic,
     Duplication,
     Graphics,
 }
@@ -439,7 +440,7 @@ enum CaptureBackend {
 fn parse_windows_serve_options(
     arguments: &[String],
 ) -> Result<(ServeOptions, CaptureBackend), &'static str> {
-    let mut backend = CaptureBackend::Duplication;
+    let mut backend = CaptureBackend::Automatic;
     let mut options = Vec::new();
     for argument in arguments {
         if argument == GRAPHICS_CAPTURE_FLAG {
@@ -583,13 +584,12 @@ pub fn serve(
     shutdown: &AtomicBool,
     report: &(dyn Fn(ServerNotice) + Sync),
 ) -> Result<(), Box<dyn Error>> {
-    serve_with_backend(
-        options,
-        password,
-        shutdown,
-        CaptureBackend::Duplication,
-        report,
-    )
+    let backend = if FOLLOW_INPUT_DESKTOP.load(Ordering::Acquire) {
+        CaptureBackend::Duplication
+    } else {
+        CaptureBackend::Automatic
+    };
+    serve_with_backend(options, password, shutdown, backend, report)
 }
 
 fn serve_with_backend(
@@ -633,9 +633,9 @@ fn serve_with_backend(
              services, disconnected Remote Desktop sessions, and the secure desktop cannot be captured"
         )
     })?;
-    if backend == CaptureBackend::Graphics {
+    if capture.uses_graphics_capture {
         report(ServerNotice::Message(
-            "Full desktop uses Windows Graphics Capture.".into(),
+            "At least one shared display uses Windows Graphics Capture.".into(),
         ));
     }
     if !capture.shared.lock()?.gpu_priority_raised {
@@ -1042,6 +1042,11 @@ fn serve_desktop(
             }
             match start_capture(&mut follower, previous_picture.as_ref(), backend) {
                 Ok((recreated, plan)) => {
+                    if recreated.uses_graphics_capture {
+                        report(ServerNotice::Message(
+                            "At least one shared display uses Windows Graphics Capture.".into(),
+                        ));
+                    }
                     previous_picture = None;
                     let size = (recreated.placement.width, recreated.placement.height);
                     if size != (framebuffer.width() as u16, framebuffer.height() as u16) {
@@ -2114,6 +2119,7 @@ fn set_clipboard_utf16(utf16: &[u16]) -> Result<u32, Box<dyn Error>> {
 /// capture; the serving loop recreates it from scratch.
 struct DesktopCapture {
     backend: CaptureBackend,
+    uses_graphics_capture: bool,
     shared: Arc<CaptureShared>,
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<()>>,
@@ -2383,6 +2389,7 @@ impl DesktopCapture {
             .map_err(|_| "display height is outside VNC limits")?;
         validate_capture_dimensions(width, height)?;
         let mut captures = Vec::new();
+        let mut uses_graphics_capture = false;
         for (owner, &index) in plan.chosen.indices.iter().enumerate() {
             let output = attached
                 .get(index)
@@ -2392,18 +2399,27 @@ impl DesktopCapture {
                 (rect.left - bounds.left) as usize,
                 (rect.top - bounds.top) as usize,
             );
-            captures.push(match backend {
-                CaptureBackend::Duplication => {
-                    DisplayCapture::Duplication(OutputCapture::new(output, owner, origin)?)
+            let graphics_capture = match backend {
+                CaptureBackend::Automatic => output.is_hdr10() && app_window::supported(),
+                CaptureBackend::Duplication => false,
+                CaptureBackend::Graphics => true,
+            };
+            captures.push(if graphics_capture {
+                if !uses_graphics_capture && secure_desktop_shown() {
+                    return Err(graphics_secure_desktop());
                 }
-                CaptureBackend::Graphics => DisplayCapture::Graphics {
+                uses_graphics_capture = true;
+                DisplayCapture::Graphics {
                     output: output.clone(),
                     origin,
-                },
+                }
+            } else {
+                DisplayCapture::Duplication(OutputCapture::new(output, owner, origin)?)
             });
         }
         let mut capture = Self {
             backend,
+            uses_graphics_capture,
             shared: Arc::new(CaptureShared::new(width, height, captures.len())),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
@@ -2538,6 +2554,16 @@ struct AttachedOutput {
     output: IDXGIOutput,
     area: DisplayArea,
     rotation: DXGI_MODE_ROTATION,
+}
+
+impl AttachedOutput {
+    /// The active output mode, independent of the monitor's advertised HDR capabilities.
+    fn is_hdr10(&self) -> bool {
+        self.output
+            .cast::<IDXGIOutput6>()
+            .and_then(|output| unsafe { output.GetDesc1() })
+            .is_ok_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    }
 }
 
 /// Desktop Duplication of one display output.
@@ -3273,6 +3299,7 @@ mod tests {
         let height = (area.bottom - area.top) as u16;
         let capture = DesktopCapture {
             backend: CaptureBackend::Duplication,
+            uses_graphics_capture: false,
             shared: Arc::new(CaptureShared::new(width, height, 1)),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
