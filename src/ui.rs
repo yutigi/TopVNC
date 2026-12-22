@@ -65,6 +65,8 @@ pub struct Config {
     /// it arrives.
     pub fps: usize,
     pub quality: Quality,
+    /// Session-local gamma in tenths, with 10 representing the source image.
+    pub gamma: u8,
     pub compression: Compression,
     /// RFB JPEG quality level, 0 (smallest) to 9 (best), used with Tight.
     pub jpeg_quality: u8,
@@ -99,6 +101,7 @@ impl Default for Config {
             clipboard: true,
             fps: 0,
             quality: Quality::Smooth,
+            gamma: 10,
             compression: Compression::Tight,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             ui_scale: 1.0,
@@ -2597,15 +2600,29 @@ pub const LIVE_NO_LIMIT: Box2 = Box2 {
 pub const LIVE_SMOOTH: Box2 = Box2 {
     x: 24,
     y: 340,
-    w: 190,
+    w: 90,
     h: 38,
 };
 pub const LIVE_SHARP: Box2 = Box2 {
-    x: 226,
-    y: 340,
-    w: 190,
-    h: 38,
+    x: 124,
+    ..LIVE_SMOOTH
 };
+pub const LIVE_GAMMA_DARKER: Box2 = Box2 {
+    x: 226,
+    w: 45,
+    ..LIVE_SMOOTH
+};
+pub const LIVE_GAMMA_RESET: Box2 = Box2 {
+    x: 281,
+    w: 80,
+    ..LIVE_GAMMA_DARKER
+};
+pub const LIVE_GAMMA_LIGHTER: Box2 = Box2 {
+    x: 371,
+    ..LIVE_GAMMA_DARKER
+};
+pub const MIN_GAMMA: u8 = 5;
+pub const MAX_GAMMA: u8 = 15;
 pub const LIVE_MOUSE_AUTO: Box2 = Box2 {
     x: 24,
     y: 410,
@@ -2883,6 +2900,16 @@ pub fn overlay(
     canvas.text(24, 316, "SCALING", ACCENT, 2);
     canvas.button(LIVE_SMOOTH, "SMOOTH", config.quality == Quality::Smooth);
     canvas.button(LIVE_SHARP, "SHARP", config.quality == Quality::Sharp);
+    canvas.text(
+        LIVE_GAMMA_DARKER.x,
+        316,
+        &format!("GAMMA {:.1}", f32::from(config.gamma) / 10.0),
+        ACCENT,
+        2,
+    );
+    canvas.button(LIVE_GAMMA_DARKER, "-", false);
+    canvas.button(LIVE_GAMMA_RESET, "RESET", false);
+    canvas.button(LIVE_GAMMA_LIGHTER, "+", false);
     canvas.text(24, 386, "GAME MOUSE", ACCENT, 2);
     canvas.button(LIVE_MOUSE_AUTO, "AUTO LOCK", config.relative_mouse);
     canvas.button(LIVE_MOUSE_OFF, "OFF", !config.relative_mouse);

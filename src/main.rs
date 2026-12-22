@@ -1497,6 +1497,7 @@ fn show_landing(
                 layer: &layer,
                 target: [0.0, 0.0, f64::from(size.width), f64::from(size.height)],
                 source: [0.0, 0.0, WIDTH as f64, HEIGHT as f64],
+                gamma: 1.0,
                 // Whole-number display scales keep the form's pixels sharp.
                 smooth: window.scale_factor().fract() != 0.0,
             }])?;
@@ -2161,6 +2162,7 @@ fn run_session(
     config: &mut Config,
     input_debug: bool,
 ) -> Result<Option<String>, Box<dyn Error>> {
+    config.gamma = 10;
     let writer = connection.session.writer();
     let result = run_session_inner(ui, connection, config, input_debug);
     let _ = writer.shutdown();
@@ -2776,6 +2778,12 @@ fn run_session_inner(
                                     } else if ui::SCALE_SLIDER.contains(x, y) {
                                         dragging_ui_scale = true;
                                         config.ui_scale = ui::scale_from_slider_x(x);
+                                    } else if ui::LIVE_GAMMA_DARKER.contains(x, y) {
+                                        config.gamma = (config.gamma - 1).max(ui::MIN_GAMMA);
+                                    } else if ui::LIVE_GAMMA_RESET.contains(x, y) {
+                                        config.gamma = 10;
+                                    } else if ui::LIVE_GAMMA_LIGHTER.contains(x, y) {
+                                        config.gamma = (config.gamma + 1).min(ui::MAX_GAMMA);
                                     } else if ui::LIVE_DEBUG.contains(x, y) {
                                         config.debug = !config.debug;
                                         title_changed = true;

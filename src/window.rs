@@ -315,7 +315,7 @@ impl Layer {
 /// are written before any is drawn, so each has a place of its own: a layer
 /// can be drawn more than once.
 const MAX_DRAWS: usize = 4;
-const PLACEMENT_BYTES: usize = size_of::<[f32; 8]>();
+const PLACEMENT_BYTES: usize = size_of::<[f32; 12]>();
 
 /// One layer to draw: where in the window, in physical pixels, and which
 /// part of the layer, in its pixels, both as x, y, width, and height.
@@ -324,6 +324,7 @@ pub struct Draw<'a> {
     pub target: [f64; 4],
     pub source: [f64; 4],
     pub smooth: bool,
+    pub gamma: f32,
 }
 
 /// Presents layers to one window.
@@ -346,6 +347,8 @@ struct Placement {
     area: vec4<f32>,
     // Texture coordinates: left, top, right, bottom.
     source: vec4<f32>,
+    // Gamma exponent, whether sampling and output are linear, and padding.
+    color: vec4<f32>,
 };
 
 @group(0) @binding(0) var image: texture_2d<f32>;
@@ -355,6 +358,7 @@ struct Placement {
 struct Varyings {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) color: vec2<f32>,
 };
 
 @vertex
@@ -368,13 +372,36 @@ fn vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) draw: u32)
     var out: Varyings;
     out.position = vec4<f32>(mix(placement.area.xy, placement.area.zw, corner), 0.0, 1.0);
     out.uv = mix(placement.source.xy, placement.source.zw, corner);
+    out.color = placement.color.xy;
     return out;
+}
+
+fn encode_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+                  12.92 * rgb, rgb <= vec3<f32>(0.0031308));
+}
+
+fn decode_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return select(pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)),
+                  rgb / 12.92, rgb <= vec3<f32>(0.04045));
 }
 
 @fragment
 fn fragment(input: Varyings) -> @location(0) vec4<f32> {
+    var rgb = textureSample(image, image_sampler, input.uv).rgb;
+    if input.color.x != 1.0 {
+        // Apply the same curve to encoded RGB even when the texture and
+        // surface perform sRGB conversion in hardware.
+        if input.color.y != 0.0 {
+            rgb = encode_srgb(rgb);
+        }
+        rgb = pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(input.color.x));
+        if input.color.y != 0.0 {
+            rgb = decode_srgb(rgb);
+        }
+    }
     // Pixels carry no alpha.
-    return vec4<f32>(textureSample(image, image_sampler, input.uv).rgb, 1.0);
+    return vec4<f32>(rgb, 1.0);
 }
 ";
 
@@ -606,7 +633,7 @@ impl Presenter {
             let [u, v, uw, vh] = draw.source;
             let (layer_width, layer_height) =
                 (f64::from(draw.layer.width), f64::from(draw.layer.height));
-            let placement: [f32; 8] = [
+            let placement = [
                 (x / width * 2.0 - 1.0) as f32,
                 (1.0 - y / height * 2.0) as f32,
                 ((x + w) / width * 2.0 - 1.0) as f32,
@@ -615,6 +642,10 @@ impl Presenter {
                 (v / layer_height) as f32,
                 ((u + uw) / layer_width) as f32,
                 ((v + vh) / layer_height) as f32,
+                draw.gamma.recip(),
+                f32::from(u8::from(self.layer_format.is_srgb())),
+                0.0,
+                0.0,
             ];
             self.gpu.queue.write_buffer(
                 &draw.layer.placements,
@@ -674,6 +705,17 @@ fn select_present_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_shader_validates_with_gamma_settings() {
+        use wgpu::naga::{front::wgsl, valid};
+
+        let module = wgsl::parse_str(SHADER).unwrap();
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+
     #[test]
     fn smooth_never_falls_back_to_tearing() {
         assert_eq!(
