@@ -44,16 +44,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
-    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+    DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIDevice,
-    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutput6, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -428,6 +428,33 @@ impl ServedImage {
     }
 }
 
+const GRAPHICS_CAPTURE_FLAG: &str = "--graphics-capture";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureBackend {
+    Automatic,
+    Duplication,
+    Graphics,
+}
+
+fn parse_windows_serve_options(
+    arguments: &[String],
+) -> Result<(ServeOptions, CaptureBackend), &'static str> {
+    let mut backend = CaptureBackend::Automatic;
+    let mut options = Vec::new();
+    for argument in arguments {
+        if argument == GRAPHICS_CAPTURE_FLAG {
+            if backend == CaptureBackend::Graphics {
+                return Err("--graphics-capture may be specified only once");
+            }
+            backend = CaptureBackend::Graphics;
+        } else {
+            options.push(argument.clone());
+        }
+    }
+    parse_serve_arguments(&options).map(|options| (options, backend))
+}
+
 /// Run `topvnc --serve` until the console asks the server to stop. Without
 /// administrator rights, the server runs in TopVNC started as administrator
 /// after approval, and this console shows its messages.
@@ -443,7 +470,7 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         .filter(|argument| *argument != NO_ELEVATE_FLAG)
         .cloned()
         .collect::<Vec<_>>();
-    let options = parse_serve_arguments(&arguments)?;
+    let (options, backend) = parse_windows_serve_options(&arguments)?;
     options.tls.server()?;
     // Capture sizes, cursor positions, and injected pointer coordinates must
     // all be physical pixels, even on scaled displays.
@@ -478,10 +505,11 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     if unsafe { SetConsoleCtrlHandler(Some(console_control_handler), 1) } == 0 {
         return Err("could not register the server shutdown handler".into());
     }
-    serve(
+    serve_with_backend(
         options,
         password,
         &SERVER_SHUTDOWN_REQUESTED,
+        backend,
         &|notice| match notice {
             // The CLI has no status view; connection counts would only be noise.
             ServerNotice::Connections(_) => {}
@@ -509,7 +537,7 @@ fn serve_for_console_with(
     pipe: &Mutex<WindowPipe>,
     arguments: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    let options = parse_serve_arguments(arguments)?;
+    let (options, backend) = parse_windows_serve_options(arguments)?;
     enable_dpi_awareness();
     let (password, owner) = {
         let mut pipe = pipe.lock().map_err(|_| "the console pipe is unusable")?;
@@ -532,10 +560,11 @@ fn serve_for_console_with(
             unsafe { WaitForSingleObject(owner.as_raw_handle(), INFINITE) };
             SERVER_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
         })?;
-    serve(
+    serve_with_backend(
         options,
         password,
         &SERVER_SHUTDOWN_REQUESTED,
+        backend,
         &|notice| match notice {
             ServerNotice::Connections(_) => {}
             notice => {
@@ -553,6 +582,21 @@ pub fn serve(
     options: ServeOptions,
     password: Option<String>,
     shutdown: &AtomicBool,
+    report: &(dyn Fn(ServerNotice) + Sync),
+) -> Result<(), Box<dyn Error>> {
+    let backend = if FOLLOW_INPUT_DESKTOP.load(Ordering::Acquire) {
+        CaptureBackend::Duplication
+    } else {
+        CaptureBackend::Automatic
+    };
+    serve_with_backend(options, password, shutdown, backend, report)
+}
+
+fn serve_with_backend(
+    options: ServeOptions,
+    password: Option<String>,
+    shutdown: &AtomicBool,
+    backend: CaptureBackend,
     report: &(dyn Fn(ServerNotice) + Sync),
 ) -> Result<(), Box<dyn Error>> {
     let tls = options.tls.server()?;
@@ -583,13 +627,18 @@ pub fn serve(
         report(ServerNotice::Message(error));
     }
     let mut follower = DisplayFollower::new(display);
-    let (capture, plan) = start_capture(&mut follower, None).map_err(|error| {
+    let (capture, plan) = start_capture(&mut follower, None, backend).map_err(|error| {
         format!(
             "{error}. Run the server in an interactive, unlocked desktop session; \
              services, disconnected Remote Desktop sessions, and the secure desktop cannot be captured"
         )
     })?;
-    if !capture.gpu_priority_raised {
+    if capture.uses_graphics_capture {
+        report(ServerNotice::Message(
+            "At least one shared display uses Windows Graphics Capture.".into(),
+        ));
+    }
+    if !capture.shared.lock()?.gpu_priority_raised {
         report(ServerNotice::Message(
             "Windows did not raise the capture GPU priority; capture may wait behind a busy game."
                 .into(),
@@ -721,6 +770,7 @@ fn serve_desktop(
             "Could not read the initial system clipboard: {error}"
         ))),
     }
+    let backend = capture.backend;
     let mut capture = Some(capture);
     let mut retry_delay = CAPTURE_RETRY_MIN;
     let mut next_retry = Instant::now();
@@ -990,8 +1040,13 @@ fn serve_desktop(
                 report(ServerNotice::Message(error.clone()));
                 last_capture_error = error;
             }
-            match start_capture(&mut follower, previous_picture.as_ref()) {
+            match start_capture(&mut follower, previous_picture.as_ref(), backend) {
                 Ok((recreated, plan)) => {
+                    if recreated.uses_graphics_capture {
+                        report(ServerNotice::Message(
+                            "At least one shared display uses Windows Graphics Capture.".into(),
+                        ));
+                    }
                     previous_picture = None;
                     let size = (recreated.placement.width, recreated.placement.height);
                     if size != (framebuffer.width() as u16, framebuffer.height() as u16) {
@@ -2058,19 +2113,18 @@ fn set_clipboard_utf16(utf16: &[u16]) -> Result<u32, Box<dyn Error>> {
     Ok(unsafe { GetClipboardSequenceNumber() })
 }
 
-/// Desktop Duplication of the selected displays. Each display is captured on
+/// Capture of the selected displays. Each display is captured on
 /// its own thread, so a display without changes never delays another, into
 /// one image arranged as on the desktop. Any failure invalidates the whole
 /// capture; the serving loop recreates it from scratch.
 struct DesktopCapture {
+    backend: CaptureBackend,
+    uses_graphics_capture: bool,
     shared: Arc<CaptureShared>,
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<()>>,
     /// The area the captured image covers on the virtual desktop.
     placement: DisplayPlacement,
-    /// Windows raised every capture device's GPU thread priority, so copies
-    /// do not queue behind a game's rendering.
-    gpu_priority_raised: bool,
 }
 
 /// The picture a stopped capture served, for a new capture of the same area.
@@ -2097,6 +2151,7 @@ impl CaptureShared {
                 captured: vec![Rect::new(0, 0, i32::from(width), i32::from(height))],
                 changed: false,
                 first_frames_pending: outputs,
+                gpu_priority_raised: true,
                 pointer: PointerOwner::default(),
                 error: None,
             }),
@@ -2182,6 +2237,8 @@ struct CaptureState {
     changed: bool,
     /// Decremented once per output, when its first frame arrives.
     first_frames_pending: usize,
+    /// Whether every capture device raised its GPU thread priority.
+    gpu_priority_raised: bool,
     pointer: PointerOwner,
     /// Why a display's capture stopped; the whole capture is then recreated.
     error: Option<String>,
@@ -2226,7 +2283,16 @@ fn capture_failure_status(error: &(dyn Error + 'static)) -> CaptureStatus {
 fn start_capture(
     follower: &mut DisplayFollower,
     previous: Option<&CapturePicture>,
+    backend: CaptureBackend,
 ) -> Result<(DesktopCapture, DisplayPlan), Box<dyn Error>> {
+    if backend == CaptureBackend::Graphics {
+        if secure_desktop_shown() {
+            return Err(graphics_secure_desktop());
+        }
+        if !app_window::supported() {
+            return Err("Windows Graphics Capture is unavailable in this session".into());
+        }
+    }
     // Read the layout first: a change while starting is then noticed.
     let layout = monitor_layout();
     let attached = attached_outputs_in(&layout)?;
@@ -2243,11 +2309,18 @@ fn start_capture(
     let (capture, plan) = capture_selected_or_primary(
         DisplayPlan::for_layout(follower.selection(), &areas, &layout)?,
         &areas,
-        |plan| DesktopCapture::new(plan, &attached, previous),
+        |plan| DesktopCapture::new(plan, &attached, previous, backend),
         |capture| capture.shared.wait_for_first_frames(FIRST_FRAME_TIMEOUT),
     )?;
     follower.started(plan.clone(), layout);
     Ok((capture, plan))
+}
+
+fn graphics_secure_desktop() -> Box<dyn Error> {
+    Box::new(CaptureUnavailable {
+        status: CaptureStatus::SecureDesktop,
+        message: "Windows Graphics Capture is paused while the secure desktop is active".into(),
+    })
 }
 
 /// An unplugged output can remain enumerated while duplication already
@@ -2307,6 +2380,7 @@ impl DesktopCapture {
         plan: &DisplayPlan,
         attached: &[AttachedOutput],
         previous: Option<&CapturePicture>,
+        backend: CaptureBackend,
     ) -> Result<Self, Box<dyn Error>> {
         let bounds = plan.chosen.bounds;
         let width = u16::try_from(bounds.right - bounds.left)
@@ -2315,6 +2389,7 @@ impl DesktopCapture {
             .map_err(|_| "display height is outside VNC limits")?;
         validate_capture_dimensions(width, height)?;
         let mut captures = Vec::new();
+        let mut uses_graphics_capture = false;
         for (owner, &index) in plan.chosen.indices.iter().enumerate() {
             let output = attached
                 .get(index)
@@ -2324,9 +2399,27 @@ impl DesktopCapture {
                 (rect.left - bounds.left) as usize,
                 (rect.top - bounds.top) as usize,
             );
-            captures.push(OutputCapture::new(output, owner, origin)?);
+            let graphics_capture = match backend {
+                CaptureBackend::Automatic => output.is_hdr10() && app_window::supported(),
+                CaptureBackend::Duplication => false,
+                CaptureBackend::Graphics => true,
+            };
+            captures.push(if graphics_capture {
+                if !uses_graphics_capture && secure_desktop_shown() {
+                    return Err(graphics_secure_desktop());
+                }
+                uses_graphics_capture = true;
+                DisplayCapture::Graphics {
+                    output: output.clone(),
+                    origin,
+                }
+            } else {
+                DisplayCapture::Duplication(OutputCapture::new(output, owner, origin)?)
+            });
         }
         let mut capture = Self {
+            backend,
+            uses_graphics_capture,
             shared: Arc::new(CaptureShared::new(width, height, captures.len())),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
@@ -2338,7 +2431,6 @@ impl DesktopCapture {
                 served_width: width,
                 served_height: height,
             },
-            gpu_priority_raised: captures.iter().all(|output| output.gpu_priority_raised),
         };
         capture.continue_from(previous);
         for output in captures {
@@ -2415,24 +2507,63 @@ impl Drop for DesktopCapture {
 }
 
 /// Capture one display until stopped or until its capture fails.
-fn capture_output(mut output: OutputCapture, shared: &CaptureShared, stop: &AtomicBool) {
+fn capture_output(output: DisplayCapture, shared: &CaptureShared, stop: &AtomicBool) {
     enable_thread_dpi_awareness();
     // A failure shows up as a lost duplication, which restarts capture.
     let _ = follow_input_desktop();
-    while !stop.load(Ordering::Acquire) {
-        if let Err(error) = output.next_frame(shared) {
-            shared.fail(error.as_ref());
-            return;
+    let capture = |gpu_priority_raised: bool,
+                   next: &mut dyn FnMut() -> Result<(), Box<dyn Error>>| {
+        if !gpu_priority_raised {
+            shared.lock()?.gpu_priority_raised = false;
         }
+        while !stop.load(Ordering::Acquire) {
+            next()?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let result = match output {
+        DisplayCapture::Duplication(mut output) => capture(output.gpu_priority_raised, &mut || {
+            output.next_frame(shared)
+        }),
+        // The WinRT Direct3D device belongs to this thread.
+        DisplayCapture::Graphics { output, origin } => {
+            app_window::MonitorCapture::new(&output, origin).and_then(|mut output| {
+                capture(output.gpu_priority_raised(), &mut || {
+                    output.next_frame(shared)
+                })
+            })
+        }
+    };
+    if let Err(error) = result {
+        shared.fail(error.as_ref());
     }
 }
 
+enum DisplayCapture {
+    Duplication(OutputCapture),
+    Graphics {
+        output: AttachedOutput,
+        origin: (usize, usize),
+    },
+}
+
 /// An attached display output and its place on the desktop.
+#[derive(Clone)]
 struct AttachedOutput {
     adapter: IDXGIAdapter1,
     output: IDXGIOutput,
     area: DisplayArea,
     rotation: DXGI_MODE_ROTATION,
+}
+
+impl AttachedOutput {
+    /// The active output mode, independent of the monitor's advertised HDR capabilities.
+    fn is_hdr10(&self) -> bool {
+        self.output
+            .cast::<IDXGIOutput6>()
+            .and_then(|output| unsafe { output.GetDesc1() })
+            .is_ok_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    }
 }
 
 /// Desktop Duplication of one display output.
@@ -3167,6 +3298,8 @@ mod tests {
         let width = (area.right - area.left) as u16;
         let height = (area.bottom - area.top) as u16;
         let capture = DesktopCapture {
+            backend: CaptureBackend::Duplication,
+            uses_graphics_capture: false,
             shared: Arc::new(CaptureShared::new(width, height, 1)),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
@@ -3178,7 +3311,6 @@ mod tests {
                 served_width: width,
                 served_height: height,
             },
-            gpu_priority_raised: true,
         };
         capture.continue_from(previous);
         capture
@@ -3820,7 +3952,8 @@ mod tests {
     fn restarted_captures_never_serve_a_black_desktop() {
         enable_thread_dpi_awareness();
         let mut follower = DisplayFollower::new(DisplaySelection::Primary);
-        let (mut capture, _) = start_capture(&mut follower, None).unwrap();
+        let (mut capture, _) =
+            start_capture(&mut follower, None, CaptureBackend::Duplication).unwrap();
         let size = usize::from(capture.placement.width) * usize::from(capture.placement.height);
         let mut served = vec![0; size];
         let started = Instant::now();
@@ -3840,7 +3973,9 @@ mod tests {
             if restart % 2 == 1 {
                 thread::sleep(CAPTURE_RETRY_MIN);
             }
-            (capture, _) = start_capture(&mut follower, picture.as_ref()).unwrap();
+            (capture, _) =
+                start_capture(&mut follower, picture.as_ref(), CaptureBackend::Duplication)
+                    .unwrap();
             // Present at once and for a while, as the serving loop does.
             let started = Instant::now();
             while started.elapsed() < Duration::from_millis(300) {
@@ -3870,8 +4005,12 @@ mod tests {
         let mut selections = vec![DisplaySelection::Primary, DisplaySelection::All];
         selections.extend((1..=displays.len()).map(DisplaySelection::Number));
         for selection in selections {
-            let (capture, plan) =
-                start_capture(&mut DisplayFollower::new(selection), None).unwrap();
+            let (capture, plan) = start_capture(
+                &mut DisplayFollower::new(selection),
+                None,
+                CaptureBackend::Duplication,
+            )
+            .unwrap();
             let chosen = choose_displays(selection, &displays).unwrap();
             assert_eq!(plan.chosen, chosen);
             assert_eq!(
@@ -3916,7 +4055,8 @@ mod tests {
         // differently keeps the capture; another display needs a new one.
         let primary = displays.iter().position(|display| display.primary).unwrap();
         let mut follower = DisplayFollower::new(DisplaySelection::Primary);
-        let (_capture, _) = start_capture(&mut follower, None).unwrap();
+        let (_capture, _) =
+            start_capture(&mut follower, None, CaptureBackend::Duplication).unwrap();
         assert_eq!(
             follower.request(primary as u8 + 1, attached_areas),
             DisplayChange::None
@@ -4122,6 +4262,14 @@ mod tests {
         password: Option<&str>,
         viewer: impl FnOnce(std::net::SocketAddr, u16, u16),
     ) {
+        serve_for_test_with_backend(password, CaptureBackend::Duplication, viewer);
+    }
+
+    pub(super) fn serve_for_test_with_backend(
+        password: Option<&str>,
+        backend: CaptureBackend,
+        viewer: impl FnOnce(std::net::SocketAddr, u16, u16),
+    ) {
         let shutdown = AtomicBool::new(false);
         let (notices, receiver) = std::sync::mpsc::channel();
         let notices = Mutex::new(notices);
@@ -4142,8 +4290,14 @@ mod tests {
         };
         thread::scope(|scope| {
             let host = scope.spawn(|| {
-                serve(options, password.map(str::to_owned), &shutdown, &report)
-                    .map_err(|error| error.to_string())
+                serve_with_backend(
+                    options,
+                    password.map(str::to_owned),
+                    &shutdown,
+                    backend,
+                    &report,
+                )
+                .map_err(|error| error.to_string())
             });
             // Also stops the host when `viewer` panics.
             let _stop = StopHost(&shutdown);

@@ -101,6 +101,8 @@ cargo run --release -- --serve 0.0.0.0:5900 --scale 0.5 --tls-cert certs.local/s
 cargo run --release -- --serve 0.0.0.0:5900 --mouse relative --tls-cert certs.local/server.pem --tls-key certs.local/server-key.pem
 ```
 
+On Windows, the interactive host uses Windows Graphics Capture for displays running in HDR10 when the API is available. This preserves the SDR desktop colors sent to the viewer. Add `--graphics-capture` to `--serve` to use the same capture API for every selected display. This capture method requires the unlocked desktop.
+
 The second and later commands listen on all network interfaces, and `--scale` sets the served size (0.25 to 1). `--mouse` chooses when the server asks viewers for relative mouse motion:
 
 - `auto`, the default, asks while a Windows host's cursor stays hidden, as it is while a game turns the camera.
