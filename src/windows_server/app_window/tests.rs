@@ -1,4 +1,5 @@
-use super::super::tests::serve_for_test;
+use super::super::CaptureBackend;
+use super::super::tests::{serve_for_test, serve_for_test_with_backend};
 use super::*;
 use std::sync::mpsc;
 use topvnc::{BUTTON_LEFT, HostWindow, InputWriter, ServedWindow, Session};
@@ -278,6 +279,126 @@ impl Picture {
 
 fn area_size(area: Rect) -> (i32, i32) {
     (area.right - area.left, area.bottom - area.top)
+}
+
+/// Compare the same opaque source before encoding, through each Windows API.
+/// Run on the affected monitor to tell whether monitor capture through WGC
+/// matches app-window capture there.
+#[test]
+#[ignore = "opens test windows and captures the live Windows desktop"]
+fn compare_desktop_and_window_capture_colors() {
+    use super::super::{attached_outputs, start_capture};
+    use crate::desktop_host::{DisplayFollower, DisplaySelection};
+    use windows::Win32::Graphics::Dxgi::IDXGIOutput6;
+
+    enable_thread_dpi_awareness();
+    assert!(supported(), "Windows Graphics Capture is unavailable");
+    let capture = |backend| {
+        start_capture(
+            &mut DisplayFollower::new(DisplaySelection::Primary),
+            None,
+            backend,
+        )
+        .unwrap()
+        .0
+    };
+    let desktop = capture(CaptureBackend::Duplication);
+    let monitor = capture(CaptureBackend::Graphics);
+    let screen = desktop.area();
+    assert_eq!(monitor.area(), screen);
+    let (width, height) = area_size(screen);
+    let stride = width as usize;
+    assert!(
+        width >= 400 && height >= 128,
+        "the test patches need a 400 × 128 desktop area"
+    );
+    let output = attached_outputs()
+        .unwrap()
+        .into_iter()
+        .find(|output| output.area.rect == screen)
+        .unwrap();
+    if let Ok(output) = output.output.cast::<IDXGIOutput6>()
+        && let Ok(mode) = unsafe { output.GetDesc1() }
+    {
+        println!(
+            "Primary display: {} × {}, {} bits per channel, DXGI color space {:?}",
+            width, height, mode.BitsPerColor, mode.ColorSpace
+        );
+    }
+    let windows = WindowThread::start();
+    let colors = [0x10_10_10, 0x40_40_40, 0x80_80_80, 0xe0_e0_e0, 0x26_71_b8];
+    let patches = colors
+        .iter()
+        .enumerate()
+        .map(|(index, &color)| {
+            let window = windows.window(
+                "TopVNC color comparison",
+                color,
+                (WS_POPUP, 0),
+                None,
+                (
+                    screen.left + 64 + 68 * index as i32,
+                    screen.top + 64,
+                    64,
+                    64,
+                ),
+            );
+            windows.run(move || unsafe {
+                assert_ne!(
+                    SetWindowPos(
+                        window.hwnd(),
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
+                    ),
+                    0
+                );
+            });
+            let mut picture = Picture::new(window);
+            picture.until("no app-window picture", |picture| {
+                picture.size() == (64, 64)
+            });
+            let area = window.live_area().unwrap();
+            (
+                area.left - screen.left + 32,
+                area.top - screen.top + 32,
+                picture.pixel(32, 32),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let mut desktop_pixels = vec![0; stride * height as usize];
+    let mut monitor_pixels = vec![0; desktop_pixels.len()];
+    let mut changed = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < deadline {
+        changed.clear();
+        desktop
+            .next_frame(&mut desktop_pixels, &mut changed)
+            .unwrap();
+        changed.clear();
+        monitor
+            .next_frame(&mut monitor_pixels, &mut changed)
+            .unwrap();
+    }
+
+    let mut match_all = true;
+    for (expected, (x, y, window)) in colors.into_iter().zip(patches) {
+        let index = y as usize * stride + x as usize;
+        let desktop = desktop_pixels[index];
+        let monitor = monitor_pixels[index];
+        println!(
+            "paint #{expected:06x}, app capture #{window:06x}, monitor capture #{monitor:06x}, Desktop Duplication #{desktop:06x}"
+        );
+        match_all &= desktop == window && monitor == window && window == expected;
+    }
+    assert!(
+        match_all,
+        "at least one Windows capture path changed a test color"
+    );
 }
 
 #[test]
@@ -713,13 +834,23 @@ pub(super) fn raise(windows: &WindowThread, key: WindowKey) {
 #[test]
 #[ignore = "opens windows on the live Windows desktop; run with --test-threads=1"]
 fn viewers_see_only_the_window_they_choose() {
+    check_window_switching(CaptureBackend::Duplication);
+}
+
+#[test]
+#[ignore = "opens windows on the live Windows desktop; run with --test-threads=1"]
+fn graphics_capture_viewers_switch_between_desktop_and_window() {
+    check_window_switching(CaptureBackend::Graphics);
+}
+
+fn check_window_switching(backend: CaptureBackend) {
     enable_thread_dpi_awareness();
     LEAVE_FOCUS.store(true, Ordering::Release);
     let windows = WindowThread::start();
     let app = (WS_OVERLAPPEDWINDOW, 0);
     let cover = windows.window("TopVNC test: cover", GREEN, app, None, (90, 90, 560, 440));
     let main = windows.window("TopVNC test: main", RED, app, None, (100, 100, 500, 400));
-    serve_for_test(Some(PASSWORD), |address, width, height| {
+    serve_for_test_with_backend(Some(PASSWORD), backend, |address, width, height| {
         let display = (i32::from(width), i32::from(height));
         let mut viewer = Viewer::connect(address, topvnc::Encoding::Zlib, (width, height));
         let listed = viewer.find("TopVNC test: main");

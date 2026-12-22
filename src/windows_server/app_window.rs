@@ -3,8 +3,9 @@
 //! would reach it. See `specs/026-window-streaming/spec.md`.
 
 use super::{
-    CaptureShared, FIRST_FRAME_TIMEOUT, MAX_PENDING_RECTS, MAX_REGION_COPIES, MappedTexture,
-    enable_thread_dpi_awareness, mapped_surface, mouse_input, process_file_name, send_inputs,
+    AttachedOutput, CaptureShared, FIRST_FRAME_TIMEOUT, FRAME_TIMEOUT, MAX_PENDING_RECTS,
+    MAX_REGION_COPIES, MappedTexture, enable_thread_dpi_awareness, graphics_secure_desktop,
+    mapped_surface, mouse_input, process_file_name, secure_desktop_shown, send_inputs,
     staging_texture,
 };
 use crate::app_windows::{OpenWindow, ResizePacer};
@@ -28,13 +29,13 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -511,16 +512,27 @@ struct CaptureDevice {
     /// `device`, as the capture API wants it.
     interop: IDirect3DDevice,
     signal: Arc<FrameSignal>,
+    gpu_priority_raised: bool,
 }
 
 impl CaptureDevice {
     fn new() -> Result<Self, Box<dyn Error>> {
+        Self::on_adapter(None)
+    }
+
+    fn on_adapter(adapter: Option<&IDXGIAdapter1>) -> Result<Self, Box<dyn Error>> {
         let mut device = None;
         let mut context = None;
+        let adapter = adapter.map(Interface::cast::<IDXGIAdapter>).transpose()?;
+        let driver = if adapter.is_some() {
+            D3D_DRIVER_TYPE_UNKNOWN
+        } else {
+            D3D_DRIVER_TYPE_HARDWARE
+        };
         unsafe {
             D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                adapter.as_ref(),
+                driver,
                 HMODULE(std::ptr::null_mut()),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -529,7 +541,7 @@ impl CaptureDevice {
                 None,
                 Some(&mut context),
             )
-            .map_err(|error| format!("could not create the window capture device: {error}"))?;
+            .map_err(|error| format!("could not create the graphics capture device: {error}"))?;
         }
         let device: ID3D11Device = device.ok_or("Direct3D did not return a capture device")?;
         let context: ID3D11DeviceContext =
@@ -542,14 +554,90 @@ impl CaptureDevice {
         };
         let dxgi: IDXGIDevice = device.cast()?;
         // Copies should not queue behind a game's rendering.
-        let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
+        let gpu_priority_raised = unsafe { dxgi.SetGPUThreadPriority(7) }.is_ok();
         let interop = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         Ok(Self {
             device,
             context,
             interop,
             signal: Arc::default(),
+            gpu_priority_raised,
         })
+    }
+}
+
+/// A complete display acquired through the same API as app windows.
+pub(super) struct MonitorCapture {
+    layer: Layer,
+    device: CaptureDevice,
+    origin: (usize, usize),
+    changed: Vec<Rect>,
+    first_frame_pending: bool,
+}
+
+impl MonitorCapture {
+    pub(super) fn new(
+        output: &AttachedOutput,
+        origin: (usize, usize),
+    ) -> Result<Self, Box<dyn Error>> {
+        let desc = unsafe { output.output.GetDesc()? };
+        let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { factory.CreateForMonitor(desc.Monitor)? };
+        let size = item.Size()?;
+        let area = output.area.rect;
+        if (size.Width, size.Height) != (area.right - area.left, area.bottom - area.top) {
+            return Err("monitor size changed while starting Windows Graphics Capture".into());
+        }
+        let device = CaptureDevice::on_adapter(Some(&output.adapter))?;
+        Ok(Self {
+            layer: Layer::from_item(&item, &device, false)?,
+            device,
+            origin,
+            changed: Vec::new(),
+            first_frame_pending: true,
+        })
+    }
+
+    pub(super) fn gpu_priority_raised(&self) -> bool {
+        self.device.gpu_priority_raised
+    }
+
+    pub(super) fn next_frame(&mut self, shared: &CaptureShared) -> Result<(), Box<dyn Error>> {
+        self.device.signal.wait(FRAME_TIMEOUT);
+        if secure_desktop_shown() {
+            return Err(graphics_secure_desktop());
+        }
+        self.changed.clear();
+        if self
+            .layer
+            .take_frames(&self.device, &mut self.changed)?
+            .is_some()
+        {
+            return Err("monitor size changed during Windows Graphics Capture".into());
+        }
+        if self.changed.is_empty() {
+            return Ok(());
+        }
+        let mapped = self.layer.map(&self.device)?;
+        let surface = mapped.surface()?;
+        let mut state = shared.lock()?;
+        let state = &mut *state;
+        for rect in self.changed.drain(..) {
+            if let Some(changed) = state.image.copy_from_at(&surface, rect, self.origin) {
+                state.captured.push(changed);
+            }
+        }
+        if state.captured.len() > MAX_PENDING_RECTS {
+            state.captured.clear();
+            state.captured.push(state.image.bounds());
+        }
+        if self.first_frame_pending {
+            self.first_frame_pending = false;
+            state.first_frames_pending -= 1;
+        }
+        state.changed = true;
+        shared.changed.notify_all();
+        Ok(())
     }
 }
 
@@ -577,6 +665,14 @@ impl Layer {
         let items = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem =
             unsafe { items.CreateForWindow(windows::Win32::Foundation::HWND(window))? };
+        Self::from_item(&item, device, true)
+    }
+
+    fn from_item(
+        item: &GraphicsCaptureItem,
+        device: &CaptureDevice,
+        hide_border: bool,
+    ) -> Result<Self, Box<dyn Error>> {
         let size = item.Size()?;
         validate_size(size)?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -590,7 +686,7 @@ impl Layer {
             signal.set();
             Ok(())
         }))?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let session = pool.CreateCaptureSession(item)?;
         // Each of these needs a newer Windows than capture itself does.
         let reports_changes = session
             .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
@@ -598,9 +694,9 @@ impl Layer {
         // One millisecond; some versions otherwise deliver 60 frames a
         // second at most.
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-        // Without this, Windows draws a yellow frame around the window on
-        // the host's display.
-        let _ = session.SetIsBorderRequired(false);
+        if hide_border {
+            let _ = session.SetIsBorderRequired(false);
+        }
         let layer = Self {
             pool,
             frame_arrived,
