@@ -18,6 +18,7 @@ use winit::dpi::PhysicalSize;
 pub struct RenderOptions {
     pub window_mode: WindowMode,
     pub quality: Quality,
+    gamma: u8,
     pub motion: MotionPresentation,
     pub performance: PerformanceMode,
     pub fps: usize,
@@ -45,6 +46,7 @@ impl RenderOptions {
         Self {
             window_mode: config.window_mode,
             quality: config.quality,
+            gamma: config.gamma,
             motion: config.motion,
             performance: config.performance,
             fps: config.fps,
@@ -71,6 +73,7 @@ impl RenderOptions {
         Config {
             window_mode: self.window_mode,
             quality: self.quality,
+            gamma: self.gamma,
             motion: self.motion,
             performance: self.performance,
             fps: self.fps,
@@ -362,12 +365,14 @@ fn render_loop(
             ]
         };
         let mut draws = Vec::with_capacity(1 + overlay_areas.len());
+        let gamma = f32::from(options.gamma) / 10.0;
         if let Some((target, source)) = options.zoom.draw(options.window_mode, remote, logical) {
             let [x, y, width, height] = target;
             draws.push(Draw {
                 layer: &image,
                 target: [x * scale, y * scale, width * scale, height * scale],
                 source,
+                gamma,
                 // Deep zoom shows remote pixels as sharp squares.
                 smooth: options.quality == Quality::Smooth
                     && !options.zoom.pixelated(options.window_mode, remote, logical),
@@ -383,6 +388,7 @@ fn render_loop(
                     source.height() as f64,
                 ],
                 smooth: options.quality == Quality::Smooth,
+                gamma,
             });
         }
         for area in overlay_areas.into_iter().flatten() {
@@ -391,6 +397,7 @@ fn render_loop(
                 target: physical(area.x, area.y, area.w, area.h),
                 source: [area.x as f64, area.y as f64, area.w as f64, area.h as f64],
                 smooth: scale.fract() != 0.0,
+                gamma: 1.0,
             });
         }
         presenter.draw_acquired(&draws, surface_frame)?;
