@@ -3,15 +3,19 @@
 //! Every method appends the messages to send to `out`; the caller writes
 //! them to its transport in order.
 
+use crate::audio::{microphone_message, select_message};
 use crate::clipboard::{ClipboardChannel, latin1_text, normalize_text};
 use crate::invalid;
 use crate::messages::{fence_message, key_event, pointer_event, set_encodings_message};
 use crate::protocol::MAX_HOST_WINDOWS;
 use crate::protocol::{
-    FENCE_REQUEST, MAX_RELATIVE_DELTA, MAX_SERVED_DISPLAYS, POINTER_MOTION_CHANGE_ENCODING,
-    RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE, SERVE_SCALE_FENCE, SERVE_WINDOW_FENCE,
+    FENCE_REQUEST, MAX_RELATIVE_DELTA, MAX_SERVED_DISPLAYS, MICROPHONE_BLOCK_BYTES,
+    POINTER_MOTION_CHANGE_ENCODING, RELATIVE_POINTER_ORIGIN, SERVE_DISPLAY_FENCE,
+    SERVE_SCALE_FENCE, SERVE_WINDOW_FENCE,
 };
-use crate::{CaptureStatus, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview};
+use crate::{
+    AudioSet, CaptureStatus, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview,
+};
 use std::io;
 use std::sync::Arc;
 
@@ -88,6 +92,10 @@ pub struct InputState {
     window_previews_revision: u64,
     capture_status: CaptureStatus,
     input_status: InputStatus,
+    /// The sound the host offers.
+    audio_offer: AudioSet,
+    /// The sound turned on.
+    audio: AudioSet,
     /// The last absolute position sent.
     position: (u16, u16),
     /// The buttons last sent.
@@ -121,6 +129,8 @@ impl InputState {
             window_previews_revision: 0,
             capture_status: CaptureStatus::Live,
             input_status: InputStatus::Accepted,
+            audio_offer: AudioSet::default(),
+            audio: AudioSet::default(),
             position: (0, 0),
             buttons: 0,
             held_keys: Vec::new(),
@@ -393,6 +403,39 @@ impl InputState {
         self.input_status = status;
     }
 
+    /// The sound the host offers; none until it says so.
+    pub fn audio_offer(&self) -> AudioSet {
+        self.audio_offer
+    }
+
+    /// The host offers `offer` from now on. What it no longer offers is
+    /// turned off, and stays off when it is offered again.
+    pub fn set_audio_offer(&mut self, offer: AudioSet, out: &mut Vec<u8>) {
+        self.audio_offer = offer;
+        self.select_audio(self.audio, out);
+    }
+
+    /// The sound turned on.
+    pub fn audio(&self) -> AudioSet {
+        self.audio
+    }
+
+    /// Turn on exactly `wanted`, as far as the host offers it.
+    pub fn select_audio(&mut self, wanted: AudioSet, out: &mut Vec<u8>) {
+        let selected = wanted.and(self.audio_offer);
+        if selected != self.audio {
+            self.audio = selected;
+            select_message(selected, out);
+        }
+    }
+
+    /// Send a block of the microphone, only while it is on.
+    pub fn microphone(&self, block: &[u8; MICROPHONE_BLOCK_BYTES], out: &mut Vec<u8>) {
+        if self.audio.microphone {
+            microphone_message(block, out);
+        }
+    }
+
     /// Ask the host to serve `display`, numbered from 1, or 0 for all
     /// displays. The host's choice is shared by every viewer.
     pub fn request_serve_display(&self, display: u8, out: &mut Vec<u8>) -> io::Result<()> {
@@ -544,6 +587,46 @@ mod tests {
         input.set_clipboard_shared(true);
         input.server_extended_cut_text(&offer, &mut out).unwrap();
         assert_eq!(out[8..], [2, 0, 0, 1]);
+    }
+
+    #[test]
+    fn audio_is_sent_only_after_the_offer_and_the_microphone_only_on_its_own() {
+        let (mut input, mut out) = (state(), Vec::new());
+        let block = [0; MICROPHONE_BLOCK_BYTES];
+        let sound = AudioSet {
+            sound: true,
+            microphone: false,
+        };
+        let both = AudioSet {
+            sound: true,
+            microphone: true,
+        };
+        input.select_audio(both, &mut out);
+        input.microphone(&block, &mut out);
+        assert!(input.audio().is_empty() && out.is_empty());
+
+        // The offer alone turns nothing on.
+        input.set_audio_offer(both, &mut out);
+        assert!(input.audio().is_empty() && out.is_empty());
+
+        input.select_audio(sound, &mut out);
+        input.microphone(&block, &mut out);
+        assert_eq!(out, [176, 0, 0, 1, 1]);
+        out.clear();
+        input.select_audio(both, &mut out);
+        input.microphone(&block, &mut out);
+        assert_eq!(out[..9], [176, 0, 0, 1, 3, 176, 2, 0, 243]);
+        assert_eq!(out.len(), 5 + 4 + MICROPHONE_BLOCK_BYTES);
+        out.clear();
+
+        // A microphone the host withdrew stays off when it is offered again.
+        input.set_audio_offer(sound, &mut out);
+        assert_eq!(out, [176, 0, 0, 1, 1]);
+        out.clear();
+        input.set_audio_offer(both, &mut out);
+        input.microphone(&block, &mut out);
+        assert_eq!(input.audio(), sound);
+        assert!(out.is_empty());
     }
 
     #[test]

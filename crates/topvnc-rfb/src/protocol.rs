@@ -40,6 +40,27 @@ pub const MAX_WINDOW_PREVIEW_WIDTH: u16 = 320;
 pub const MAX_WINDOW_PREVIEW_HEIGHT: u16 = 240;
 /// The most JPEG bytes in one preview.
 pub const MAX_WINDOW_PREVIEW_BYTES: usize = 64 * 1024;
+/// TopVNC private pseudo-encoding (TVNA): the sound a host offers. A
+/// payload-free rectangle with `x` = [`crate::AudioSet`] code and `y` =
+/// width = height = 0. Offered only to viewers that logged in with a
+/// password. See `specs/030-audio-forwarding/spec.md`.
+pub const AUDIO_ENCODING: i32 = 0x5456_4e41;
+/// Message type of sound in both directions, used only after the offer:
+/// an operation, a 16-bit length, and that many bytes.
+pub const AUDIO_MESSAGE: u8 = 176;
+/// The viewer turns host sound and its microphone on or off.
+pub const AUDIO_SELECT_OPERATION: u8 = 0;
+/// A block of host sound.
+pub const AUDIO_SOUND_OPERATION: u8 = 1;
+/// A block of the viewer's microphone.
+pub const AUDIO_MICROPHONE_OPERATION: u8 = 2;
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// Samples per channel in a block: 10 ms.
+pub const AUDIO_BLOCK_FRAMES: usize = 480;
+/// One channel: a sample, a step index, and four bits per sample.
+pub const MICROPHONE_BLOCK_BYTES: usize = 3 + AUDIO_BLOCK_FRAMES / 2;
+/// Two channels, one after the other.
+pub const SOUND_BLOCK_BYTES: usize = 2 * MICROPHONE_BLOCK_BYTES;
 /// The most host displays the display capability describes.
 pub const MAX_SERVED_DISPLAYS: u8 = 16;
 pub const MAX_FRAMEBUFFER_DIMENSION: u16 = 8192;

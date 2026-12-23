@@ -185,6 +185,48 @@ pub fn save_windows_key(enabled: bool) -> io::Result<()> {
     save_switch("windows-key", enabled)
 }
 
+/// Hosts whose answer about sound is remembered; the oldest is forgotten.
+const MAX_AUDIO_HOSTS: usize = 100;
+
+fn audio_host(line: &str) -> Option<(&str, bool)> {
+    let (choice, host) = line.split_once(' ')?;
+    Some((host, choice == "on"))
+}
+
+fn audio_choice_in(saved: &str, host: &str) -> Option<bool> {
+    saved
+        .lines()
+        .filter_map(audio_host)
+        .find(|(known, _)| *known == host)
+        .map(|(_, on)| on)
+}
+
+fn with_audio_choice(saved: &str, host: &str, on: bool) -> String {
+    let mut lines = saved
+        .lines()
+        .filter(|line| audio_host(line).is_some_and(|(known, _)| known != host))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    lines.push(format!("{} {host}", if on { "on" } else { "off" }));
+    let oldest = lines.len().saturating_sub(MAX_AUDIO_HOSTS);
+    lines[oldest..].join("\n") + "\n"
+}
+
+/// Whether to play the sound of `host`, or `None` when the user was not
+/// asked yet. The microphone is never remembered.
+pub fn audio_choice(host: &str) -> Option<bool> {
+    let saved = fs::read_to_string(directory()?.join("audio-hosts")).ok()?;
+    audio_choice_in(&saved, host)
+}
+
+pub fn save_audio_choice(host: &str, on: bool) -> io::Result<()> {
+    let dir = directory().ok_or_else(|| io::Error::other("settings directory unavailable"))?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("audio-hosts");
+    let saved = fs::read_to_string(&path).unwrap_or_default();
+    fs::write(path, with_audio_choice(&saved, host, on))
+}
+
 pub fn save_clipboard(shared: bool) -> io::Result<()> {
     save_switch("clipboard", shared)
 }
@@ -194,4 +236,30 @@ pub fn save_apps_view(view: crate::window_picker::View) -> io::Result<()> {
     let dir = directory().ok_or_else(|| io::Error::other("settings directory unavailable"))?;
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("apps-view"), view.name())
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+
+    #[test]
+    fn sound_is_remembered_per_host_and_bounded() {
+        let saved = with_audio_choice("", "pc:5900", true);
+        assert_eq!(saved, "on pc:5900\n");
+        let saved = with_audio_choice(&saved, "pc:5901", false);
+        assert_eq!(audio_choice_in(&saved, "pc:5900"), Some(true));
+        assert_eq!(audio_choice_in(&saved, "pc:5901"), Some(false));
+        assert_eq!(audio_choice_in(&saved, "pc:590"), None);
+        let saved = with_audio_choice(&saved, "pc:5900", false);
+        assert_eq!(saved, "off pc:5901\noff pc:5900\n");
+        // A damaged file turns nothing on.
+        assert_eq!(audio_choice_in("yes pc:5900\non", "pc:5900"), Some(false));
+        let mut saved = saved;
+        for port in 0..200 {
+            saved = with_audio_choice(&saved, &format!("pc:{port}"), true);
+        }
+        assert_eq!(saved.lines().count(), MAX_AUDIO_HOSTS);
+        assert_eq!(audio_choice_in(&saved, "pc:199"), Some(true));
+        assert_eq!(audio_choice_in(&saved, "pc:5900"), None);
+    }
 }

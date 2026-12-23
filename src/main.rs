@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use topvnc::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
-    BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, Encoding, Framebuffer,
-    InputStatus, InputWriter, ListenerId, ListenerSecurity, PerformanceMode, Security,
-    ServerListeners, Session, StatsSnapshot, encoding_name,
+    AudioSet, BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT,
+    BUTTON_WHEEL_DOWN, BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus,
+    Encoding, Framebuffer, InputStatus, InputWriter, ListenerId, ListenerSecurity, PerformanceMode,
+    Security, ServerListeners, Session, StatsSnapshot, encoding_name,
 };
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -33,9 +33,13 @@ mod windows_server;
 #[cfg(windows)]
 mod windows_service;
 
+mod audio_device;
 mod clipboard_sync;
 mod helpers;
+#[cfg(windows)]
+mod host_audio;
 mod host_service;
+mod session_audio;
 mod settings;
 mod ui;
 mod web_access;
@@ -2155,6 +2159,20 @@ fn send_motion(writer: &InputWriter, buttons: u16, motion: &mut (f64, f64)) -> s
     Ok(())
 }
 
+/// The question about the host's sound, while it is shown.
+fn audio_prompt_at(audio: ui::AudioView, window: &Window) -> Option<ui::AudioPrompt> {
+    audio
+        .asking
+        .then(|| ui::audio_prompt(logical_size(window)))
+        .flatten()
+}
+
+fn remember_audio(host: &str, on: bool) {
+    if let Err(error) = settings::save_audio_choice(host, on) {
+        eprintln!("Could not remember the audio setting: {error}");
+    }
+}
+
 fn run_session(
     ui: &mut Ui,
     connection: NativeConnection,
@@ -2250,6 +2268,7 @@ fn run_session_inner(
                                 writer.serve_window(),
                                 writer.host_windows(),
                                 writer.window_previews_revision(),
+                                writer.audio_offer(),
                             )
                         };
                         let controls_before = controls();
@@ -2324,6 +2343,16 @@ fn run_session_inner(
     let mut ui_captured_mouse = false;
     let mut focused = window.has_focus();
     let clipboard = clipboard_sync::ClipboardSync::start(&writer, config.clipboard, focused)?;
+    // Everything is off at the start of a session, so a microphone is never
+    // live again after a reconnect.
+    let waker = ui.waker();
+    let mut audio = session_audio::SessionAudio::new(&writer, move || waker.wake());
+    let audio_host = format!("{}:{}", config.host.trim(), config.port.trim());
+    // The host offered sound, so the answer for it was looked up.
+    let mut audio_offered = false;
+    let mut audio_asking = false;
+    let mut audio_problem = None;
+    let mut audio_shown = ui::AudioView::default();
     let mut locked = false;
     // A minimized or fully covered window draws nothing until it is shown.
     let mut occluded = false;
@@ -2357,6 +2386,38 @@ fn run_session_inner(
         }
         if writer.input_status() != input_status {
             input_status = writer.input_status();
+            title_changed = true;
+        }
+        let audio_offer = writer.audio_offer();
+        audio.limit(audio_offer);
+        if audio_offer.sound && !audio_offered {
+            audio_offered = true;
+            match settings::audio_choice(&audio_host) {
+                None => audio_asking = true,
+                Some(on) => audio.set(AudioSet {
+                    sound: on,
+                    microphone: false,
+                }),
+            }
+        }
+        let problem = audio.problem();
+        if audio_problem != problem {
+            if let Some(problem) = &problem {
+                eprintln!("Audio: {problem}");
+            }
+            audio_problem = problem;
+            title_changed = true;
+        }
+        let audio_view = ui::AudioView {
+            offer: audio_offer,
+            on: audio.wanted(),
+            microphone_live: audio.microphone_live(),
+            asking: audio_asking && audio_offer.sound,
+        };
+        if audio_shown != audio_view {
+            audio_shown = audio_view;
+            overlay_changed = true;
+            redraw = true;
             title_changed = true;
         }
         let serve_scale = writer.serve_scale();
@@ -2569,7 +2630,9 @@ fn run_session_inner(
                             let (x, y) = (point.0.max(0.0) as usize, point.1.max(0.0) as usize);
                             let (apps, settings) =
                                 ui::session_buttons(config.ui_scale, windows.offered());
-                            let over_button = settings.contains(x, y)
+                            let over_button = audio_prompt_at(audio_shown, &window)
+                                .is_some_and(|prompt| prompt.area.contains(x, y))
+                                || settings.contains(x, y)
                                 || apps.is_some_and(|apps| apps.contains(x, y));
                             if settings_open && windows.hover(Some((x, y))) {
                                 overlay_changed = true;
@@ -2789,8 +2852,36 @@ fn run_session_inner(
                                                 "Could not remember the clipboard setting: {error}"
                                             );
                                         }
+                                    } else if ui::LIVE_SOUND.contains(x, y) && audio_offer.sound {
+                                        let mut wanted = audio.wanted();
+                                        wanted.sound = !wanted.sound;
+                                        audio.set(wanted);
+                                        audio_asking = false;
+                                        remember_audio(&audio_host, wanted.sound);
+                                    } else if ui::LIVE_MICROPHONE.contains(x, y)
+                                        && audio_offer.microphone
+                                    {
+                                        let mut wanted = audio.wanted();
+                                        wanted.microphone = !wanted.microphone;
+                                        audio.set(wanted);
                                     } else if ui::DISCONNECT.contains(x, y) {
                                         return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                if let Some(prompt) = audio_prompt_at(audio_shown, &window)
+                                    && let Some((x, y)) = at
+                                    && prompt.area.contains(x, y)
+                                {
+                                    ui_captured_mouse = true;
+                                    let enable = prompt.enable.contains(x, y);
+                                    if enable || prompt.keep_off.contains(x, y) {
+                                        audio_asking = false;
+                                        audio.set(AudioSet {
+                                            sound: enable,
+                                            ..audio.wanted()
+                                        });
+                                        remember_audio(&audio_host, enable);
                                     }
                                     continue;
                                 }
@@ -2971,6 +3062,13 @@ fn run_session_inner(
                 }
                 InputStatus::Rejected => status += " · host rejects input",
             }
+            if audio_shown.microphone_live {
+                status += " · MIC LIVE";
+            }
+            if let Some(problem) = &audio_problem {
+                status += " · ";
+                status += problem;
+            }
             if zoom.is_zoomed() {
                 status += &format!(" · zoom {}", zoom_label(zoom.factor()));
             }
@@ -2985,6 +3083,7 @@ fn run_session_inner(
         options.occluded = occluded;
         options.serve_scale = dragging_serve_scale.or(serve_scale);
         options.serve_display = serve_display;
+        options.audio = audio_shown;
         // Clicks are matched against the layout drawn last.
         windows.resize(logical_size(&window));
         options.windows = windows.clone();

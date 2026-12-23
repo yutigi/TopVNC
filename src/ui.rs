@@ -43,8 +43,22 @@ pub enum Compression {
 /// RFB JPEG quality level (0-9) used with Tight unless `--quality` sets one.
 pub const DEFAULT_JPEG_QUALITY: u8 = 6;
 
+/// The session's sound, as the overlay shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioView {
+    pub offer: topvnc::AudioSet,
+    /// What the user turned on.
+    pub on: topvnc::AudioSet,
+    /// The microphone is open.
+    pub microphone_live: bool,
+    /// Ask whether to play the host's sound.
+    pub asking: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Of the running session; nothing is on outside one.
+    pub audio: AudioView,
     pub tls: topvnc::transport::TlsOptions,
     pub performance: PerformanceMode,
     pub motion: MotionPresentation,
@@ -85,6 +99,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            audio: AudioView::default(),
             tls: Default::default(),
             performance: PerformanceMode::Standard,
             motion: MotionPresentation::Smooth,
@@ -2672,24 +2687,105 @@ pub const LIVE_MOTION_IMMEDIATE: Box2 = Box2 {
     w: 190,
     h: 24,
 };
+pub const LIVE_SOUND: Box2 = Box2 {
+    x: 24,
+    y: 636,
+    w: 190,
+    h: 24,
+};
+pub const LIVE_MICROPHONE: Box2 = Box2 {
+    x: 226,
+    y: 636,
+    w: 190,
+    h: 24,
+};
 pub const LIVE_DEBUG: Box2 = Box2 {
     x: 24,
-    y: 656,
+    y: 666,
     w: 132,
-    h: 42,
+    h: 32,
 };
 pub const LIVE_CLIPBOARD: Box2 = Box2 {
     x: 160,
-    y: 656,
+    y: 666,
     w: 120,
-    h: 42,
+    h: 32,
 };
 pub const DISCONNECT: Box2 = Box2 {
     x: 284,
-    y: 656,
+    y: 666,
     w: 132,
-    h: 42,
+    h: 32,
 };
+
+/// The question about the host's sound, which leaves the rest of the window
+/// to the remote computer.
+#[derive(Clone, Copy)]
+pub struct AudioPrompt {
+    pub area: Box2,
+    pub enable: Box2,
+    pub keep_off: Box2,
+}
+
+/// Where the question is in a window of this size, or `None` when it does
+/// not fit; F8 has the same switch.
+pub fn audio_prompt((width, height): (usize, usize)) -> Option<AudioPrompt> {
+    let (w, h) = (424, 100);
+    if width < w + 16 || height < 2 * h {
+        return None;
+    }
+    let area = Box2 {
+        x: (width - w) / 2,
+        y: height - h - 12,
+        w,
+        h,
+    };
+    let button = |x, w| Box2 {
+        x: area.x + x,
+        y: area.y + 54,
+        w,
+        h: 34,
+    };
+    Some(AudioPrompt {
+        area,
+        enable: button(16, 168),
+        keep_off: button(200, 208),
+    })
+}
+
+pub fn draw_audio_prompt(canvas: &mut Canvas<'_>, prompt: &AudioPrompt) {
+    canvas.fill(prompt.area, BG);
+    canvas.frame(prompt.area, ACCENT);
+    let (x, y) = (prompt.area.x + 16, prompt.area.y + 14);
+    canvas.text(x, y, "HEAR THE REMOTE COMPUTER?", TEXT, 2);
+    canvas.text(
+        x,
+        y + 22,
+        "YOUR MICROPHONE STAYS OFF. CHANGE BOTH IN F8.",
+        MUTED,
+        1,
+    );
+    canvas.button(prompt.enable, "ENABLE AUDIO", true);
+    canvas.button(prompt.keep_off, "KEEP AUDIO OFF", false);
+}
+
+/// The badge shown for as long as the microphone is live, or `None` when the
+/// window has no room for it; the title says so, too.
+pub fn microphone_badge((width, height): (usize, usize)) -> Option<Box2> {
+    let (w, h) = (124, 28);
+    (width >= w + 24 && height >= h + 24).then(|| Box2 {
+        x: width - w - 12,
+        y: 12,
+        w,
+        h,
+    })
+}
+
+pub fn draw_microphone_badge(canvas: &mut Canvas<'_>, area: Box2) {
+    canvas.fill(area, ERROR);
+    canvas.frame(area, TEXT);
+    canvas.text(area.x + 9, area.y + 7, "MIC LIVE", BG, 2);
+}
 const SLIDER_LEFT: usize = 36;
 const SLIDER_RIGHT: usize = 404;
 
@@ -2955,6 +3051,34 @@ pub fn overlay(
         },
         config.debug,
     );
+    if config.audio.offer.sound {
+        canvas.button(LIVE_SOUND, "HOST AUDIO", config.audio.on.sound);
+    } else {
+        canvas.text(
+            LIVE_SOUND.x,
+            LIVE_SOUND.y + 8,
+            "NO AUDIO FROM THIS HOST",
+            MUTED,
+            1,
+        );
+    }
+    if config.audio.offer.microphone {
+        let label = match (config.audio.on.microphone, config.audio.microphone_live) {
+            (_, true) => "MIC: LIVE",
+            (true, false) => "MIC: STARTING",
+            (false, false) => "MIC: OFF",
+        };
+        canvas.button(LIVE_MICROPHONE, label, config.audio.on.microphone);
+    } else {
+        let y = LIVE_MICROPHONE.y + 8;
+        canvas.text(
+            LIVE_MICROPHONE.x,
+            y,
+            "HOST HAS NO VIRTUAL MICROPHONE",
+            MUTED,
+            1,
+        );
+    }
     // Lit while text is shared.
     canvas.button(LIVE_CLIPBOARD, "CLIPBOARD", config.clipboard);
     canvas.button(DISCONNECT, "DISCONNECT", false);
@@ -3085,6 +3209,32 @@ mod tests {
             assert!(LIVE_MOTION_SMOOTH.y + LIVE_MOTION_SMOOTH.h < 552);
             assert!(LIVE_MOTION_SMOOTH.x + LIVE_MOTION_SMOOTH.w < LIVE_MOTION_IMMEDIATE.x);
         }
+    }
+
+    #[test]
+    fn the_audio_question_and_badge_fit_or_are_left_out() {
+        for size in [(440, 200), (1280, 720), (3840, 2160)] {
+            let AudioPrompt {
+                area,
+                enable,
+                keep_off,
+            } = audio_prompt(size).unwrap();
+            assert!(area.x + area.w <= size.0 && area.y + area.h <= size.1);
+            for (button, name) in [(enable, "ENABLE AUDIO"), (keep_off, "KEEP AUDIO OFF")] {
+                assert!(12 + name.len() * 12 <= button.w, "{name} overflows");
+                assert!(button.x + button.w < area.x + area.w);
+                assert!(button.y + button.h < area.y + area.h);
+            }
+            assert!(enable.x + enable.w < keep_off.x);
+            assert!(!area.contains(size.0 / 2, 0));
+            let badge = microphone_badge(size).unwrap();
+            assert!(badge.x + badge.w <= size.0);
+            assert!(badge.y + badge.h < area.y);
+        }
+        assert!(audio_prompt((400, 720)).is_none());
+        assert!(audio_prompt((1280, 150)).is_none());
+        assert!(microphone_badge((100, 100)).is_none());
+        assert!(Config::default().audio.on.is_empty());
     }
 
     #[test]
@@ -3483,6 +3633,16 @@ mod tests {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
             assert!(area.y + area.h < LIVE_DISPLAY_ROW.y);
         }
+        // Sound has its own row between the button size and the last one.
+        for (area, name) in [
+            (LIVE_SOUND, "HOST AUDIO"),
+            (LIVE_MICROPHONE, "MIC: STARTING"),
+        ] {
+            assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
+            assert!(area.y > SCALE_SLIDER.y + SCALE_SLIDER.h);
+            assert!(area.y + area.h < LIVE_DEBUG.y);
+        }
+        const { assert!(LIVE_SOUND.x + LIVE_SOUND.w < LIVE_MICROPHONE.x) };
         // The last row holds three buttons side by side.
         let last = [
             (LIVE_DEBUG, "DEBUG: OFF"),
