@@ -3,8 +3,7 @@
 //! `--windows` opens the APPS tab with cards, `--list` as a list,
 //! `--served` with one of its windows shown, `--hover` with the pointer over
 //! a window, and `--buttons` draws the on-screen buttons of the closed panel.
-//! `--audio` draws the question about sound and the microphone badge instead,
-//! and with the panel, the sound and microphone turned on.
+//! `--audio` turns the microphone on, and with `--buttons` shows its badge.
 //! `--size=WIDTHxHEIGHT` lays the APPS tab out for a viewer of that size
 //! instead of 1280x720.
 #[allow(dead_code)]
@@ -183,11 +182,10 @@ fn main() -> io::Result<()> {
                     microphone: available,
                 },
                 on: topvnc::AudioSet {
-                    sound: has("--audio"),
+                    sound: available,
                     microphone: has("--audio"),
                 },
                 microphone_live: has("--audio"),
-                ..ui::AudioView::default()
             },
             ..ui::Config::default()
         },
@@ -204,9 +202,6 @@ fn main() -> io::Result<()> {
         let mut canvas = ui::Canvas::new(&mut pixels, width, height);
         if let Some(badge) = ui::microphone_badge((width, height)).filter(|_| !open) {
             ui::draw_microphone_badge(&mut canvas, badge);
-        }
-        if let Some(prompt) = ui::audio_prompt((width, height)).filter(|_| !open) {
-            ui::draw_audio_prompt(&mut canvas, &prompt);
         }
     }
     let mut output = io::BufWriter::new(io::stdout().lock());

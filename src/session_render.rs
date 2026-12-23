@@ -331,22 +331,13 @@ fn render_loop(
         let apps_area = apps_area.and_then(|area| clip(area, logical));
         let notice = options.windows.notice();
         let notice_area = notice.and_then(|notice| clip(notice.area(logical), logical));
-        let prompt = (options.audio.asking && !options.open && !options.locked)
-            .then(|| ui::audio_prompt(logical))
-            .flatten();
         // Shown even while the pointer is locked in a game.
         let badge = options
             .audio
             .microphone_live
             .then(|| ui::microphone_badge(logical))
             .flatten();
-        let overlay_areas = [
-            notice_area,
-            area,
-            apps_area,
-            prompt.map(|prompt| prompt.area),
-            badge,
-        ];
+        let overlay_areas = [notice_area, area, apps_area, badge];
         // The overlay is small; do not upload it on every incoming game frame.
         if redraw {
             let mut canvas = Canvas::new(&mut overlay.pixels, logical.0, logical.1);
@@ -364,9 +355,6 @@ fn render_loop(
                     &options.windows,
                     security,
                 );
-            }
-            if let Some(prompt) = &prompt {
-                ui::draw_audio_prompt(&mut canvas, prompt);
             }
             if let Some(badge) = badge {
                 ui::draw_microphone_badge(&mut canvas, badge);

@@ -201,6 +201,10 @@ fn audio_choice_in(saved: &str, host: &str) -> Option<bool> {
         .map(|(_, on)| on)
 }
 
+fn plays_audio_in(saved: &str, host: &str) -> bool {
+    audio_choice_in(saved, host).unwrap_or(true)
+}
+
 fn with_audio_choice(saved: &str, host: &str, on: bool) -> String {
     let mut lines = saved
         .lines()
@@ -212,11 +216,12 @@ fn with_audio_choice(saved: &str, host: &str, on: bool) -> String {
     lines[oldest..].join("\n") + "\n"
 }
 
-/// Whether to play the sound of `host`, or `None` when the user was not
-/// asked yet. The microphone is never remembered.
-pub fn audio_choice(host: &str) -> Option<bool> {
-    let saved = fs::read_to_string(directory()?.join("audio-hosts")).ok()?;
-    audio_choice_in(&saved, host)
+/// Whether to play the sound of `host`: yes, unless the user turned it off
+/// for that host. The microphone is never remembered.
+pub fn plays_audio(host: &str) -> bool {
+    directory()
+        .and_then(|dir| fs::read_to_string(dir.join("audio-hosts")).ok())
+        .is_none_or(|saved| plays_audio_in(&saved, host))
 }
 
 pub fn save_audio_choice(host: &str, on: bool) -> io::Result<()> {
@@ -252,6 +257,10 @@ mod audio_tests {
         assert_eq!(audio_choice_in(&saved, "pc:590"), None);
         let saved = with_audio_choice(&saved, "pc:5900", false);
         assert_eq!(saved, "off pc:5901\noff pc:5900\n");
+        // Sound plays unless it was turned off for this host.
+        assert!(plays_audio_in("", "pc:5900"));
+        assert!(plays_audio_in(&saved, "other:5900"));
+        assert!(!plays_audio_in(&saved, "pc:5900"));
         // A damaged file turns nothing on.
         assert_eq!(audio_choice_in("yes pc:5900\non", "pc:5900"), Some(false));
         let mut saved = saved;

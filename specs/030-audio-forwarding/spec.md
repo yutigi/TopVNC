@@ -4,13 +4,13 @@ Tracks [issue 43](https://github.com/yutigi/TopVNC/issues/43).
 
 ## Scope
 
-A viewer can hear the host's sound, and can lend its microphone to apps on the host, such as Discord, Slack, and Microsoft Teams. Both are off until the user turns them on.
+A viewer can hear the host's sound, and can lend its microphone to apps on the host, such as Discord, Slack, and Microsoft Teams. Host sound is on by default. The microphone is off until the user turns it on.
 
 This first part covers:
 
 - **Protocol:** a private capability, `TVNA`, with sound in both directions.
 - **Windows host:** captures what the default output device plays, and plays the viewer's microphone into a virtual audio cable.
-- **Native viewer:** a prompt on the first connection to a host with sound, **HOST AUDIO** and **MIC** switches in F8, and a **MIC LIVE** badge.
+- **Native viewer:** **AUDIO** and **MIC** switches in F8, which say why when the host does not offer one, and a **MIC LIVE** badge.
 
 Not in this part: the macOS host and the browser client. They offer no sound, and everything else in a session works as before.
 
@@ -18,9 +18,9 @@ Not in this part: the macOS host and the browser client. They offer no sound, an
 
 | Question | Decision |
 | --- | --- |
-| On by default? | **No.** Nothing is captured, encoded, buffered, or sent until a viewer turns it on. |
+| On by default? | **Host sound: yes. Microphone: no.** This replaces the off-by-default sound and the first-connection prompt that issue 43 asked for. While something is off, it is not captured, encoded, buffered, or sent. |
 | Who is offered sound? | Only viewers that logged in with a **password**, like app windows. |
-| What is remembered? | The answer to the prompt, **for host audio only**, per host and port. The microphone is off at the start of every session, including after a reconnect. |
+| What is remembered? | Host audio that the user turned **off**, per host and port. The microphone is off at the start of every session, including after a reconnect. |
 | Codec? | **IMA ADPCM** at 48 kHz in 10 ms blocks: about 390 kbit/s for stereo sound and 195 kbit/s for a mono microphone. It adds no delay and no native library. Opus would need about a quarter of that and can be added later as another capability. |
 | How do apps on the host see the microphone? | Through a **virtual audio cable** that the user installs. Windows accepts new input devices only from a signed driver, which TopVNC does not have. |
 | What if two viewers share a microphone? | They are mixed. |
@@ -64,8 +64,8 @@ There is no echo cancellation. On a call, use headphones, so that the microphone
 ## Acceptance criteria
 
 - [x] Scope and acceptance criteria are recorded here.
-- [x] Nothing is captured, encoded, buffered, or sent before the user opts in.
-- [ ] In a live session, the prompt does not block remote control, and dismissing it keeps audio off.
+- [x] Nothing is captured, encoded, buffered, or sent while audio is off.
+- [ ] In a live session, host audio starts on its own, and stays off for a host once turned off.
 - [x] Host audio and the microphone have their own switches; host audio never turns on the microphone.
 - [ ] In a live session, a live microphone is always shown, and is off after a reconnect.
 - [ ] Turning audio off releases the devices without ending the session.
@@ -85,9 +85,9 @@ Checked on one computer with Windows 11.
 | --- | --- | --- |
 | Codec, messages, limits, malformed messages, buffers | Automated tests in `topvnc-rfb` | Passed |
 | Offers, opting in and out, mixing, a viewer that leaves with its microphone on, viewers without audio or a password | Automated tests in `topvnc`, partly over TCP | Passed |
-| Sample rates and channel layouts, remembered answers, layout of the prompt, badge, and switches | Automated tests in `topvnc` | Passed |
+| Sample rates and channel layouts, the default and remembered choice, layout of the badge and switches | Automated tests in `topvnc` | Passed |
 | A viewer hears a real output device through the Windows host's code, only while sound is on | `a_viewer_hears_this_computer_only_while_sound_is_on`, run by hand | Passed |
-| The viewer's own speakers and microphone, the prompt in a live session | | Not run |
+| The viewer's own speakers and microphone in a live session | | Not run |
 | A virtual audio cable, and calls in Discord, Slack, and Teams | | Not run |
 | The host service, whose agent runs as SYSTEM | | Not run |
 | macOS and Linux viewers | | Not compiled or run |

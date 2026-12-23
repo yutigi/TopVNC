@@ -51,8 +51,6 @@ pub struct AudioView {
     pub on: topvnc::AudioSet,
     /// The microphone is open.
     pub microphone_live: bool,
-    /// Ask whether to play the host's sound.
-    pub asking: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2687,6 +2685,8 @@ pub const LIVE_MOTION_IMMEDIATE: Box2 = Box2 {
     w: 190,
     h: 24,
 };
+const AUDIO_MISSING: &str = "AUDIO: NOT OFFERED BY HOST";
+const MICROPHONE_MISSING: &str = "MIC: NO VIRTUAL CABLE ON HOST";
 pub const LIVE_SOUND: Box2 = Box2 {
     x: 24,
     y: 636,
@@ -2717,57 +2717,6 @@ pub const DISCONNECT: Box2 = Box2 {
     w: 132,
     h: 32,
 };
-
-/// The question about the host's sound, which leaves the rest of the window
-/// to the remote computer.
-#[derive(Clone, Copy)]
-pub struct AudioPrompt {
-    pub area: Box2,
-    pub enable: Box2,
-    pub keep_off: Box2,
-}
-
-/// Where the question is in a window of this size, or `None` when it does
-/// not fit; F8 has the same switch.
-pub fn audio_prompt((width, height): (usize, usize)) -> Option<AudioPrompt> {
-    let (w, h) = (424, 100);
-    if width < w + 16 || height < 2 * h {
-        return None;
-    }
-    let area = Box2 {
-        x: (width - w) / 2,
-        y: height - h - 12,
-        w,
-        h,
-    };
-    let button = |x, w| Box2 {
-        x: area.x + x,
-        y: area.y + 54,
-        w,
-        h: 34,
-    };
-    Some(AudioPrompt {
-        area,
-        enable: button(16, 168),
-        keep_off: button(200, 208),
-    })
-}
-
-pub fn draw_audio_prompt(canvas: &mut Canvas<'_>, prompt: &AudioPrompt) {
-    canvas.fill(prompt.area, BG);
-    canvas.frame(prompt.area, ACCENT);
-    let (x, y) = (prompt.area.x + 16, prompt.area.y + 14);
-    canvas.text(x, y, "HEAR THE REMOTE COMPUTER?", TEXT, 2);
-    canvas.text(
-        x,
-        y + 22,
-        "YOUR MICROPHONE STAYS OFF. CHANGE BOTH IN F8.",
-        MUTED,
-        1,
-    );
-    canvas.button(prompt.enable, "ENABLE AUDIO", true);
-    canvas.button(prompt.keep_off, "KEEP AUDIO OFF", false);
-}
 
 /// The badge shown for as long as the microphone is live, or `None` when the
 /// window has no room for it; the title says so, too.
@@ -3051,34 +3000,38 @@ pub fn overlay(
         },
         config.debug,
     );
-    if config.audio.offer.sound {
-        canvas.button(LIVE_SOUND, "HOST AUDIO", config.audio.on.sound);
-    } else {
-        canvas.text(
-            LIVE_SOUND.x,
-            LIVE_SOUND.y + 8,
-            "NO AUDIO FROM THIS HOST",
-            MUTED,
-            1,
-        );
-    }
-    if config.audio.offer.microphone {
-        let label = match (config.audio.on.microphone, config.audio.microphone_live) {
+    // Both switches are always there; one that cannot be used says why.
+    let mut switch = |area: Box2, offered: bool, on: bool, label: &str, missing: &str| {
+        if offered {
+            canvas.button(area, label, on);
+        } else {
+            canvas.frame(area, BORDER);
+            canvas.text(area.x + 8, area.y + 8, missing, MUTED, 1);
+        }
+    };
+    let audio = config.audio;
+    switch(
+        LIVE_SOUND,
+        audio.offer.sound,
+        audio.on.sound,
+        if audio.on.sound {
+            "AUDIO: ON"
+        } else {
+            "AUDIO: OFF"
+        },
+        AUDIO_MISSING,
+    );
+    switch(
+        LIVE_MICROPHONE,
+        audio.offer.microphone,
+        audio.on.microphone,
+        match (audio.on.microphone, audio.microphone_live) {
             (_, true) => "MIC: LIVE",
             (true, false) => "MIC: STARTING",
             (false, false) => "MIC: OFF",
-        };
-        canvas.button(LIVE_MICROPHONE, label, config.audio.on.microphone);
-    } else {
-        let y = LIVE_MICROPHONE.y + 8;
-        canvas.text(
-            LIVE_MICROPHONE.x,
-            y,
-            "HOST HAS NO VIRTUAL MICROPHONE",
-            MUTED,
-            1,
-        );
-    }
+        },
+        MICROPHONE_MISSING,
+    );
     // Lit while text is shared.
     canvas.button(LIVE_CLIPBOARD, "CLIPBOARD", config.clipboard);
     canvas.button(DISCONNECT, "DISCONNECT", false);
@@ -3212,27 +3165,12 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_question_and_badge_fit_or_are_left_out() {
+    fn the_microphone_badge_fits_or_is_left_out() {
         for size in [(440, 200), (1280, 720), (3840, 2160)] {
-            let AudioPrompt {
-                area,
-                enable,
-                keep_off,
-            } = audio_prompt(size).unwrap();
-            assert!(area.x + area.w <= size.0 && area.y + area.h <= size.1);
-            for (button, name) in [(enable, "ENABLE AUDIO"), (keep_off, "KEEP AUDIO OFF")] {
-                assert!(12 + name.len() * 12 <= button.w, "{name} overflows");
-                assert!(button.x + button.w < area.x + area.w);
-                assert!(button.y + button.h < area.y + area.h);
-            }
-            assert!(enable.x + enable.w < keep_off.x);
-            assert!(!area.contains(size.0 / 2, 0));
             let badge = microphone_badge(size).unwrap();
             assert!(badge.x + badge.w <= size.0);
-            assert!(badge.y + badge.h < area.y);
+            assert!(badge.y + badge.h <= size.1);
         }
-        assert!(audio_prompt((400, 720)).is_none());
-        assert!(audio_prompt((1280, 150)).is_none());
         assert!(microphone_badge((100, 100)).is_none());
         assert!(Config::default().audio.on.is_empty());
     }
@@ -3635,7 +3573,7 @@ mod tests {
         }
         // Sound has its own row between the button size and the last one.
         for (area, name) in [
-            (LIVE_SOUND, "HOST AUDIO"),
+            (LIVE_SOUND, "AUDIO: OFF"),
             (LIVE_MICROPHONE, "MIC: STARTING"),
         ] {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
@@ -3643,6 +3581,12 @@ mod tests {
             assert!(area.y + area.h < LIVE_DEBUG.y);
         }
         const { assert!(LIVE_SOUND.x + LIVE_SOUND.w < LIVE_MICROPHONE.x) };
+        for (area, reason) in [
+            (LIVE_SOUND, AUDIO_MISSING),
+            (LIVE_MICROPHONE, MICROPHONE_MISSING),
+        ] {
+            assert!(8 + reason.len() * 6 <= area.w, "{reason} overflows");
+        }
         // The last row holds three buttons side by side.
         let last = [
             (LIVE_DEBUG, "DEBUG: OFF"),
