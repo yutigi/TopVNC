@@ -53,6 +53,8 @@ use web_access::runtime::{HostServer, ServerRequest, WebRuntime};
 use window::{Draw, Layer, Presenter, Ui, UiEvent};
 mod session_render;
 mod view_zoom;
+#[cfg(windows)]
+mod virtual_microphone;
 mod window_picker;
 use session_render::{RenderOptions, RenderWorker};
 use topvnc::presentation::{FrameMailbox, MotionPresentation};

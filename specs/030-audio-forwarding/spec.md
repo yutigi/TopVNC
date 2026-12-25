@@ -22,7 +22,7 @@ Not in this part: the macOS host and the browser client. They offer no sound, an
 | Who is offered sound? | Only viewers that logged in with a **password**, like app windows. |
 | What is remembered? | Host audio that the user turned **off**, per host and port. The microphone is off at the start of every session, including after a reconnect. |
 | Codec? | **IMA ADPCM** at 48 kHz in 10 ms blocks: about 390 kbit/s for stereo sound and 195 kbit/s for a mono microphone. It adds no delay and no native library. Opus would need about a quarter of that and can be added later as another capability. |
-| How do apps on the host see the microphone? | Through a **virtual audio cable** that the user installs. Windows accepts new input devices only from a signed driver, which TopVNC does not have. |
+| How do apps on the host see the microphone? | Through a **virtual audio cable** that the user installs. Windows accepts new input devices only from a signed driver, which TopVNC does not have. [Spec 031](../031-virtual-microphone/spec.md) adds TopVNC's own, which is not released yet. |
 | What if two viewers share a microphone? | They are mixed. |
 
 ## Protocol
