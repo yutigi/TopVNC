@@ -50,12 +50,13 @@ jobs:
         with:
           persist-credentials: false
       # display-info links libxcb with RandR and Render. winit loads Wayland,
-      # X11 and xkbcommon at run time, so they need no headers to build.
+      # X11 and xkbcommon at run time, so they need no headers to build. cpal
+      # links ALSA.
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxcb1-dev libxcb-randr0-dev libxcb-render0-dev
+          sudo apt-get install -y --no-install-recommends libxcb1-dev libxcb-randr0-dev libxcb-render0-dev libasound2-dev
       # rust-toolchain.toml pins the compiler, Clippy and rustfmt.
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use audio_hub::HostAudio;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,19 +16,22 @@ use topvnc_rfb::messages::{
 };
 use topvnc_rfb::protocol::*;
 pub use topvnc_rfb::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_WHEEL_DOWN,
-    BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus, DamageRect, Encoding,
-    Framebuffer, HostWindow, InputStatus, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS,
-    MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS, MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT,
-    MAX_WINDOW_PREVIEW_WIDTH, Security, ServedDisplays, ServedWindow, ServerInfo, WindowPreview,
-    WindowState, encoding_name, negotiate, negotiate_with_encoding, normalize_text,
-    windows_line_endings,
+    AudioEncoder, AudioSet, BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT,
+    BUTTON_WHEEL_DOWN, BUTTON_WHEEL_LEFT, BUTTON_WHEEL_RIGHT, BUTTON_WHEEL_UP, CaptureStatus,
+    DamageRect, Encoding, Framebuffer, HostWindow, InputStatus, JitterBuffer,
+    MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVED_DISPLAYS,
+    MAX_WINDOW_PREVIEW_BYTES, MAX_WINDOW_PREVIEW_HEIGHT, MAX_WINDOW_PREVIEW_WIDTH,
+    MICROPHONE_BLOCK_SAMPLES, SOUND_BLOCK_SAMPLES, Security, ServedDisplays, ServedWindow,
+    ServerInfo, WindowPreview, WindowState, decode_sound, encoding_name, negotiate,
+    negotiate_with_encoding, normalize_text, windows_line_endings,
 };
 use topvnc_rfb::{
-    ClipboardChannel, Decoded, InputState, MessageReader, RectDecoder, ServerMessage,
-    WindowRequest, latin1_text, parse_window_request, window_status_fields,
+    AudioRequest, ClipboardChannel, Decoded, InputState, MessageReader, RectDecoder, ServerMessage,
+    WindowRequest, latin1_text, parse_audio_request, parse_window_request, sound_message,
+    window_status_fields,
 };
 
+mod audio_hub;
 mod listeners;
 pub use listeners::{ListenerId, ListenerSecurity, ServerListeners};
 pub mod presentation;
@@ -36,6 +40,7 @@ use transport::NativeStream;
 mod tight;
 use tight::TightSettings;
 mod window_offer;
+use audio_hub::AudioHub;
 pub use window_offer::SourceRequest;
 use window_offer::WindowOffer;
 
@@ -612,6 +617,7 @@ pub struct VncServer {
     capture_status: Arc<std::sync::atomic::AtomicU16>,
     /// The [`InputStatus`] code viewers are told.
     input_status: Arc<std::sync::atomic::AtomicU16>,
+    audio: Arc<AudioHub>,
     events: std::sync::mpsc::SyncSender<ClientEvent>,
     event_receiver: Mutex<std::sync::mpsc::Receiver<ClientEvent>>,
     config: ServerConfig,
@@ -692,6 +698,12 @@ struct ServerSessions {
 impl ServerSessions {
     fn watch(&mut self, client_id: u64, waker: SessionWaker) {
         self.wakers.insert(client_id, waker);
+    }
+
+    fn wake(&self, client_id: u64) {
+        if let Some(waker) = self.wakers.get(&client_id) {
+            waker.wake();
+        }
     }
 
     fn wake_all(&self) {
@@ -775,6 +787,14 @@ impl ServerSessions {
             }
         }
     }
+}
+
+/// No code panics halfway through a change to the registry, so a poisoned
+/// lock is still usable.
+fn lock_sessions(sessions: &Mutex<ServerSessions>) -> std::sync::MutexGuard<'_, ServerSessions> {
+    sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The server framebuffer's generation, width, and height in one atomic, so
@@ -910,6 +930,7 @@ impl VncServer {
             input_status: Arc::new(std::sync::atomic::AtomicU16::new(
                 InputStatus::Accepted.code(),
             )),
+            audio: Arc::default(),
             events,
             event_receiver: Mutex::new(event_receiver),
             config,
@@ -1004,6 +1025,15 @@ impl VncServer {
     pub fn set_input_status(&self, status: InputStatus) {
         if self.input_status.swap(status.code(), Ordering::AcqRel) != status.code() {
             self.wake_sessions();
+        }
+    }
+
+    /// The host's side of its viewers' sound. No sound is offered until
+    /// [`HostAudio::set_offer`] is called.
+    pub fn audio(&self) -> HostAudio {
+        HostAudio {
+            hub: Arc::clone(&self.audio),
+            sessions: Arc::clone(&self.sessions),
         }
     }
 
@@ -1205,6 +1235,7 @@ impl VncServer {
             authenticated: listener.password.is_some(),
             capture_status: Arc::clone(&self.capture_status),
             input_status: Arc::clone(&self.input_status),
+            audio: Arc::clone(&self.audio),
             clipboard: Arc::clone(&self.clipboard),
             thread_setup: self.config.thread_setup,
             priority: self.config.priority,
@@ -1395,6 +1426,8 @@ struct SessionShared {
     capture_status: Arc<std::sync::atomic::AtomicU16>,
     /// The [`InputStatus`] code viewers are told.
     input_status: Arc<std::sync::atomic::AtomicU16>,
+    /// Offered only to an authenticated client.
+    audio: Arc<AudioHub>,
     clipboard: Arc<Mutex<ServerClipboard>>,
     /// See [`ServerConfig::thread_setup`].
     thread_setup: Option<fn()>,
@@ -1522,6 +1555,7 @@ fn serve_client(
             encodings: ClientEncodings::default(),
             position: None,
             clipboard: Arc::clone(&clipboard),
+            audio: shared.authenticated.then(|| Arc::clone(&shared.audio)),
         };
         let events = events.clone();
         let thread_setup = shared.thread_setup;
@@ -1569,6 +1603,8 @@ fn serve_client(
         std::thread::sleep(Duration::from_millis(1));
     }
     let _ = reader.join();
+    // Only after the reader ended can the client not turn it on again.
+    shared.audio.select(client_id, AudioSet::default());
     result
 }
 
@@ -1589,6 +1625,8 @@ struct ClientReader {
     /// Shared with the writer. Text is decoded here, so it reaches the host
     /// before the key events that paste it.
     clipboard: Arc<Mutex<ClipboardChannel>>,
+    /// `None` for a client that did not log in with a password.
+    audio: Option<Arc<AudioHub>>,
 }
 
 impl ClientReader {
@@ -1701,6 +1739,9 @@ fn read_client_message(
                     .map(|encoding| i32::from_be_bytes(*encoding)),
             );
             state.encodings = encodings;
+            if let Some(audio) = state.audio.as_ref().filter(|_| !encodings.audio) {
+                audio.select(client_id, AudioSet::default());
+            }
             session
                 .send(SessionInput::Encodings(encodings))
                 .map_err(|_| session_closed())?;
@@ -1799,6 +1840,26 @@ fn read_client_message(
                 .send(SessionInput::Fence { flags, payload })
                 .map_err(|_| session_closed())?;
         }
+        AUDIO_MESSAGE => {
+            let Some(audio) = state.audio.as_ref().filter(|_| state.encodings.audio) else {
+                return Err(invalid("audio was not offered"));
+            };
+            let mut header = [0; 3];
+            stream.read_exact(&mut header)?;
+            let request = parse_audio_request(header, || {
+                let mut body = [0];
+                stream.read_exact(&mut body)?;
+                Ok(body[0])
+            })?;
+            match request {
+                AudioRequest::Select(selected) => audio.select(client_id, selected),
+                AudioRequest::Microphone => {
+                    let mut block = [0; MICROPHONE_BLOCK_BYTES];
+                    stream.read_exact(&mut block)?;
+                    audio.receive(client_id, &block)?;
+                }
+            }
+        }
         _ => return Err(invalid("unknown client message")),
     }
     Ok(())
@@ -1817,6 +1878,7 @@ struct ClientEncodings {
     fence: bool,
     continuous_updates: bool,
     extended_clipboard: bool,
+    audio: bool,
     /// QEMU Pointer Motion Change: the client sends relative motion on request.
     pointer_motion_change: bool,
     /// The client sends extended PointerEvents once acknowledged.
@@ -1846,6 +1908,7 @@ impl ClientEncodings {
                 FENCE_ENCODING => result.fence = true,
                 CONTINUOUS_UPDATES_ENCODING => result.continuous_updates = true,
                 EXTENDED_CLIPBOARD_ENCODING => result.extended_clipboard = true,
+                AUDIO_ENCODING => result.audio = true,
                 POINTER_MOTION_CHANGE_ENCODING => result.pointer_motion_change = true,
                 EXTENDED_MOUSE_BUTTONS_ENCODING => result.extended_mouse_buttons = true,
                 level @ tight::QUALITY_LEVEL_0..=-23 => {
@@ -2094,6 +2157,8 @@ fn write_client_updates(
     let mut announced_status = CaptureStatus::Live.code();
     // And that the host accepts their input.
     let mut announced_input = InputStatus::Accepted.code();
+    // And that it offers no sound.
+    let mut announced_audio = AudioSet::default();
     let mut encoder = SessionEncoder {
         priority: session.priority,
         performance: session.performance,
@@ -2112,6 +2177,18 @@ fn write_client_updates(
             client_id,
             &mut clipboard_revision,
         )?;
+        // Between updates, ahead of the next one: sound is small and late
+        // sound is useless.
+        if encodings.audio && session.authenticated {
+            let blocks = session.audio.take_sound(client_id);
+            if !blocks.is_empty() {
+                let mut messages = Vec::new();
+                for block in &blocks {
+                    sound_message(block, &mut messages);
+                }
+                stream.write_all(&messages)?;
+            }
+        }
         let (current_generation, width, height) = {
             let fb = shared
                 .lock()
@@ -2234,6 +2311,19 @@ fn write_client_updates(
                 body: None,
             });
             announced_input = input_status;
+        }
+        let audio = session.audio.offer();
+        if encodings.audio && session.authenticated && audio != announced_audio {
+            pseudo.retain(|rect| rect.encoding != AUDIO_ENCODING);
+            pseudo.push(PseudoRect {
+                encoding: AUDIO_ENCODING,
+                x: u16::from(audio.code()),
+                y: 0,
+                width: 0,
+                height: 0,
+                body: None,
+            });
+            announced_audio = audio;
         }
         if encodings.pointer_motion_change {
             let relative = session.relative_pointer.load(Ordering::Acquire);
@@ -3391,6 +3481,8 @@ enum ServerControl<'a> {
     },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
+    AudioOffer(AudioSet),
+    Sound(&'a [u8; SOUND_BLOCK_BYTES]),
     /// The server supports continuous updates, or stopped sending them.
     EndOfContinuousUpdates,
     Fence {
@@ -3470,6 +3562,8 @@ fn read_update_inner(
             }
             ServerMessage::CaptureStatus(status) => control(ServerControl::CaptureStatus(status))?,
             ServerMessage::InputStatus(status) => control(ServerControl::InputStatus(status))?,
+            ServerMessage::AudioOffer(offer) => control(ServerControl::AudioOffer(offer))?,
+            ServerMessage::Sound(block) => control(ServerControl::Sound(block))?,
             ServerMessage::PointerMode { relative } => {
                 control(ServerControl::PointerMode { relative })?
             }
@@ -3539,7 +3633,11 @@ struct WriterState {
     out: Vec<u8>,
     /// Takes text the host copied.
     on_clipboard: Option<Box<dyn Fn(String) + Send>>,
+    /// Takes the host's sound.
+    on_sound: Option<SoundReceiver>,
 }
+
+type SoundReceiver = Box<dyn FnMut(&[i16; SOUND_BLOCK_SAMPLES]) + Send>;
 
 impl WriterState {
     /// Let `build` update the input state and write the messages it adds.
@@ -3580,6 +3678,7 @@ impl InputWriter {
             input: InputState::new(encodings),
             out: Vec::new(),
             on_clipboard: None,
+            on_sound: None,
         })))
     }
 
@@ -3611,6 +3710,41 @@ impl InputWriter {
     pub fn request_serve_scale(&self, percent: u8) -> io::Result<()> {
         self.state()?
             .write(|input, out| input.request_serve_scale(percent, out))
+    }
+
+    /// The sound the host offers.
+    pub fn audio_offer(&self) -> AudioSet {
+        self.state()
+            .map(|state| state.input.audio_offer())
+            .unwrap_or_default()
+    }
+
+    /// Turn on exactly `wanted`, as far as the host offers it. Host sound
+    /// and the microphone are off until this is called.
+    pub fn select_audio(&self, wanted: AudioSet) -> io::Result<()> {
+        self.state()?.write(|input, out| {
+            input.select_audio(wanted, out);
+            Ok(())
+        })
+    }
+
+    /// Send 10 ms of the microphone, encoded with [`AudioEncoder`]. Nothing
+    /// is sent while the microphone is off.
+    pub fn send_microphone(&self, block: &[u8; MICROPHONE_BLOCK_BYTES]) -> io::Result<()> {
+        self.state()?.write(|input, out| {
+            input.microphone(block, out);
+            Ok(())
+        })
+    }
+
+    /// Call `deliver` with each 10 ms of the host's sound. It runs on the
+    /// thread that reads updates and must not block or use this writer.
+    pub fn on_sound(
+        &self,
+        deliver: impl FnMut(&[i16; SOUND_BLOCK_SAMPLES]) + Send + 'static,
+    ) -> io::Result<()> {
+        self.state()?.on_sound = Some(Box::new(deliver));
+        Ok(())
     }
 
     /// The host display served, when the host offers display switching.
@@ -4051,6 +4185,21 @@ impl Session {
                     writer.state()?.input.set_input_status(status);
                     Ok(())
                 }
+                ServerControl::AudioOffer(offer) => writer.state()?.write(|input, out| {
+                    input.set_audio_offer(offer, out);
+                    Ok(())
+                }),
+                ServerControl::Sound(block) => {
+                    let samples = decode_sound(block)?;
+                    let mut state = writer.state()?;
+                    // Sound may have been on its way when it was turned off.
+                    if state.input.audio().sound
+                        && let Some(deliver) = &mut state.on_sound
+                    {
+                        deliver(&samples);
+                    }
+                    Ok(())
+                }
                 ServerControl::EndOfContinuousUpdates => {
                     if continuous.get() {
                         // The server stopped pushing; go back to requests.
@@ -4205,6 +4354,7 @@ mod tests {
             authenticated: true,
             capture_status: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             input_status: Arc::new(std::sync::atomic::AtomicU16::new(0)),
+            audio: Arc::default(),
             clipboard: Arc::new(Mutex::new(ServerClipboard::default())),
             thread_setup: None,
             priority: UpdatePriority::Whole,
@@ -4223,6 +4373,7 @@ mod tests {
             encodings: ClientEncodings::default(),
             position: None,
             clipboard: Arc::new(Mutex::new(ClipboardChannel::server())),
+            audio: None,
         }
     }
 
@@ -5653,6 +5804,140 @@ mod tests {
         while server.take_window_preview_requests() != [1] {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
+        }
+        server.stop();
+    }
+
+    /// Read updates until `done`. Sound is no update, so each read asks for
+    /// one that it can return after.
+    fn read_until(session: &mut Session, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline);
+            session.writer().request_update(false, 4, 2).unwrap();
+            session
+                .read_update_pipelined(&mut Vec::new(), |_, _, _, _, _| Ok(()))
+                .unwrap();
+        }
+    }
+
+    const SOUND: AudioSet = AudioSet {
+        sound: true,
+        microphone: false,
+    };
+    const SOUND_AND_MICROPHONE: AudioSet = AudioSet {
+        sound: true,
+        microphone: true,
+    };
+
+    #[test]
+    fn sound_and_the_microphone_cross_only_while_each_is_on() {
+        let (server, address) = start_password_server();
+        let audio = server.audio();
+        audio.set_offer(SOUND_AND_MICROPHONE);
+        let mut session =
+            Session::connect_with_encoding(&address.to_string(), false, Encoding::Raw, || {
+                Ok(WINDOWS_PASSWORD.into())
+            })
+            .unwrap();
+        let writer = session.writer();
+        let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        writer
+            .on_sound(move |samples| {
+                assert_eq!(samples.len(), SOUND_BLOCK_SAMPLES);
+                counter.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        read_until(&mut session, || {
+            writer.audio_offer() == SOUND_AND_MICROPHONE
+        });
+        // The offer turned nothing on, so there is nothing to capture.
+        audio.send_sound(&[500; SOUND_BLOCK_SAMPLES]);
+        assert!(audio.demand().is_empty());
+
+        let off = AudioSet::default();
+        let wait = Duration::from_secs(5);
+        writer.select_audio(SOUND).unwrap();
+        assert_eq!(audio.wait_demand(off, wait), SOUND);
+        for _ in 0..3 {
+            audio.send_sound(&[500; SOUND_BLOCK_SAMPLES]);
+        }
+        read_until(&mut session, || heard.load(Ordering::Relaxed) == 3);
+
+        writer.select_audio(SOUND_AND_MICROPHONE).unwrap();
+        assert_eq!(audio.wait_demand(SOUND, wait), SOUND_AND_MICROPHONE);
+        let mut encoder = AudioEncoder::<1>::default();
+        for _ in 0..4 {
+            let block = encoder.encode(&[9_000; MICROPHONE_BLOCK_SAMPLES]);
+            writer.send_microphone(&block).unwrap();
+        }
+        let mut mixed = [0; MICROPHONE_BLOCK_SAMPLES];
+        let deadline = Instant::now() + wait;
+        while mixed[MICROPHONE_BLOCK_SAMPLES - 1] < 8_000 {
+            assert!(Instant::now() < deadline);
+            audio.mix_microphones(&mut mixed);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Turning it off ends the demand, and the session goes on.
+        writer.select_audio(off).unwrap();
+        assert!(audio.wait_demand(SOUND_AND_MICROPHONE, wait).is_empty());
+        writer
+            .send_microphone(&encoder.encode(&[0; MICROPHONE_BLOCK_SAMPLES]))
+            .unwrap();
+        audio.set_offer(off);
+        read_until(&mut session, || writer.audio_offer().is_empty());
+
+        // A viewer that leaves with its microphone on frees it.
+        audio.set_offer(SOUND_AND_MICROPHONE);
+        read_until(&mut session, || !writer.audio_offer().is_empty());
+        writer.select_audio(SOUND_AND_MICROPHONE).unwrap();
+        assert_eq!(audio.wait_demand(off, wait), SOUND_AND_MICROPHONE);
+        writer.shutdown().unwrap();
+        assert!(audio.wait_demand(SOUND_AND_MICROPHONE, wait).is_empty());
+        server.stop();
+    }
+
+    #[test]
+    fn viewers_without_audio_or_a_password_are_never_sent_any() {
+        let select = [AUDIO_MESSAGE, 0, 0, 1, 1];
+        let (locked, locked_address) = start_password_server();
+        let (open, open_address) = start_insecure_server(Framebuffer::new(4, 2).unwrap());
+        for (server, address, password, encodings) in [
+            (&locked, locked_address, Some(WINDOWS_PASSWORD), &[0][..]),
+            (&open, open_address, None, &[0, AUDIO_ENCODING][..]),
+        ] {
+            server.audio().set_offer(SOUND_AND_MICROPHONE);
+            let (mut client, width, height) = raw_client_with(address, password, encodings);
+            request(&mut client, false, width, height);
+            // Video works, and the offer is not in it.
+            let rectangles = read_rectangles(&mut client);
+            assert!(rectangles.iter().all(|rect| rect.4 == 0));
+            // One that asks anyway is disconnected.
+            client.write_all(&select).unwrap();
+            assert!(!matches!(client.read(&mut [0]), Ok(1)));
+            assert!(server.audio().demand().is_empty());
+            server.stop();
+        }
+    }
+
+    #[test]
+    fn malformed_audio_messages_end_the_session() {
+        let (server, address) = start_password_server();
+        server.audio().set_offer(SOUND_AND_MICROPHONE);
+        let mut block = vec![AUDIO_MESSAGE, 2, 0, 243];
+        block.extend_from_slice(&[0xff; MICROPHONE_BLOCK_BYTES]);
+        for message in [
+            vec![AUDIO_MESSAGE, 0, 0, 1, 4],
+            vec![AUDIO_MESSAGE, 0, 255, 255],
+            vec![AUDIO_MESSAGE, 1, 1, 230],
+            block,
+        ] {
+            let (mut client, _, _) =
+                raw_client_with(address, Some(WINDOWS_PASSWORD), &[0, AUDIO_ENCODING]);
+            client.write_all(&message).unwrap();
+            assert!(!matches!(client.read(&mut [0]), Ok(1)), "{message:?}");
         }
         server.stop();
     }
@@ -7275,6 +7560,7 @@ mod tests {
                 CAPTURE_STATUS_ENCODING,
                 INPUT_STATUS_ENCODING,
                 EXTENDED_CLIPBOARD_ENCODING,
+                AUDIO_ENCODING,
                 POINTER_MOTION_CHANGE_ENCODING,
                 EXTENDED_MOUSE_BUTTONS_ENCODING,
             ],
