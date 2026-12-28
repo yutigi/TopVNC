@@ -101,42 +101,69 @@ function app(saved = {}) {
 function type(a) { a.click(a.$('[data-mode="type"]')); a.sent.length = 0; }
 function gesture(a, name, properties) { return a.fire(a.$('#keyboard-languages'), name, properties); }
 
-test('real deck composes shifted text locally and sends one committed insertion', () => {
+test('each key types at once, with no draft or Insert step', () => {
   const a = app(); type(a);
-  a.click(a.modifier('Shift')); a.character('Q'); a.character('q');
-  assert.equal(a.$('#compose').value, 'Qq'); assert.deepEqual(a.sent, []);
+  assert.equal(a.$('#compose'), undefined); assert.equal(a.$('#insert-text'), undefined);
+  a.click(a.modifier('Shift')); a.character('Q');
+  assert.deepEqual(a.sent, [{ kind: 'text', text: 'Q' }]);
   assert.equal(a.modifier('Shift').attrs['aria-pressed'], 'false');
-  a.click(a.$('#insert-text'));
-  assert.deepEqual(a.sent, [{ kind: 'text', text: 'Qq' }]); assert.equal(a.$('#compose').value, '');
+  a.character('q'); a.click(a.$('#keyboard-space'));
+  assert.deepEqual(a.sent.map(m => m.text), ['Q', 'q', ' ']);
+  for (const enter of ['#keyboard-return', '.dock-enter']) {
+    a.sent.length = 0; a.click(a.$(enter));
+    assert.deepEqual(a.sent.map(m => [m.keysym, m.down]), [[0xff0d, true], [0xff0d, false]]);
+  }
 });
 
-test('Ctrl/Alt chords consume modifiers without sending the local draft', () => {
-  const a = app(); type(a); a.character('q');
+test('touch keys act on touch-down once, including overlapping thumbs and Shift', () => {
+  const a = app(); type(a);
+  const key = value => a.$$('[data-character]').find(node => node.dataset.character === value);
+  const q = key('q'); const w = key('w');
+  assert.equal(a.fire(q, 'pointerdown', { pointerId: 1 }).defaultPrevented, true);
+  assert.deepEqual(a.sent.map(m => m.text), ['q']); assert.equal(q.classList.contains('is-pressed'), true);
+  a.fire(w, 'pointerdown', { pointerId: 2 });
+  assert.deepEqual(a.sent.map(m => m.text), ['q', 'w']);
+  a.fire(q, 'pointerup', { pointerId: 1 }); a.fire(q, 'click', { detail: 1 });
+  a.fire(w, 'pointercancel', { pointerId: 2 });
+  assert.equal(a.sent.length, 2);
+  assert.equal(q.classList.contains('is-pressed'), false); assert.equal(w.classList.contains('is-pressed'), false);
+  a.fire(q, 'pointerdown', { button: 2 }); assert.equal(a.sent.length, 2);
+  const shift = a.$('.keyboard-shift');
+  a.fire(shift, 'pointerdown', { pointerId: 1 }); a.fire(shift, 'click', { detail: 1 });
+  assert.equal(a.modifier('Shift').attrs['aria-pressed'], 'true');
+  a.fire(key('E'), 'pointerdown', { pointerId: 2 });
+  assert.equal(a.sent.at(-1).text, 'E'); assert.equal(a.modifier('Shift').attrs['aria-pressed'], 'false');
+  a.click(a.$('.keyboard-shift')); assert.equal(a.modifier('Shift').attrs['aria-pressed'], 'true');
+  a.connected(false); a.sent.length = 0;
+  a.fire(key('Q'), 'pointerdown'); assert.deepEqual(a.sent, []);
+});
+
+test('Ctrl/Alt chords send keys instead of text and consume modifiers', () => {
+  const a = app(); type(a);
   a.click(a.modifier('Ctrl')); a.click(a.modifier('Alt')); a.character('c');
   assert.deepEqual(a.sent.map(m => [m.keysym, m.down]), [[0xffe3, true], [0xffe9, true], [99, true], [99, false], [0xffe9, false], [0xffe3, false]]);
-  assert.equal(a.$('#compose').value, 'q');
   a.sent.length = 0; a.click(a.modifier('Ctrl')); a.click(a.$('.dock-enter'));
-  assert.equal(a.sent.some(m => m.kind === 'text'), false); assert.equal(a.$('#compose').value, 'q');
+  assert.deepEqual(a.sent.map(m => [m.keysym, m.down]), [[0xffe3, true], [0xff0d, true], [0xff0d, false], [0xffe3, false]]);
 });
 
 test('held Backspace repeats only while the custom Type keyboard remains active', () => {
-  const a = app(); type(a); a.character('q'); a.character('w'); a.character('e');
+  const a = app(); type(a);
+  const presses = () => a.sent.filter(m => m.keysym === 0xff08 && m.down).length;
   a.fire(a.$('#keyboard-backspace'), 'pointerdown');
-  assert.equal(a.$('#compose').value, 'qw');
-  a.hold(); assert.equal(a.$('#compose').value, 'q');
+  assert.equal(presses(), 1);
+  a.hold(); assert.equal(presses(), 2);
   a.click(a.$('[data-mode="keys"]')); a.hold();
-  assert.equal(a.$('#compose').value, 'q');
-  assert.equal(a.sent.some(m => m.kind === 'keysym'), false);
+  assert.equal(presses(), 2);
 });
 
-test('globe tap cycles once; hold slide release selects and preserves draft', () => {
-  const a = app(); type(a); a.character('q');
+test('globe tap cycles once; hold slide release selects without typing', () => {
+  const a = app(); type(a);
   gesture(a, 'pointerdown'); gesture(a, 'pointerup'); a.fire(a.$('#keyboard-languages'), 'click', { detail: 1 });
-  assert.equal(a.$('#compose').lang, 'th');
+  assert.equal(a.$('#keyboard-rows').lang, 'th');
   gesture(a, 'pointerdown'); a.hold();
   const item = a.$$('[data-language-id]').find(n => n.dataset.languageId === 'ja');
   a.point(item); gesture(a, 'pointermove', { clientY: 400 }); gesture(a, 'pointerup', { clientY: 400 });
-  assert.equal(a.$('#compose').lang, 'ja'); assert.equal(a.$('#compose').value, 'q');
+  assert.equal(a.$('#keyboard-rows').lang, 'ja'); assert.deepEqual(a.sent, []);
   assert.equal(a.$('#language-popover').hidden, true);
   assert.equal(JSON.parse(a.store.get('topvnc.mobile.languages.v1')).selected, 'ja');
 });
@@ -148,7 +175,7 @@ test('globe release-on-key, outside cancellation and keyboard navigation work', 
   a.fire(a.$('#language-popover'), 'keydown', { key: 'End' }); assert.equal(a.document.activeElement, a.$('[data-language-manage]'));
   a.fire(a.$('#language-popover'), 'keydown', { key: 'Escape' }); assert.equal(a.$('#language-popover').hidden, true);
   gesture(a, 'pointerdown'); a.hold(); a.point(a.$('#screen')); gesture(a, 'pointerup');
-  assert.equal(a.$('#compose').lang, 'en'); assert.equal(a.$('#language-popover').hidden, true);
+  assert.equal(a.$('#keyboard-rows').lang, 'en'); assert.equal(a.$('#language-popover').hidden, true);
 });
 
 test('source, mode, orientation, cancellation and blur dismiss language menus', () => {
@@ -170,7 +197,7 @@ test('native composition blocks transitions and custom keys until commit', () =>
   a.click(a.$('[data-mode="keys"]')); a.click(a.$('#custom-keyboard')); a.click(a.$('.dock-enter'));
   assert.equal(a.ui.nativeActive(), true); assert.deepEqual(a.sent, []);
   a.fire(a.$('#keyboard'), 'compositionend'); a.click(a.$('#custom-keyboard')); a.character('q');
-  assert.equal(a.ui.nativeActive(), false); assert.equal(a.$('#compose').value, 'q');
+  assert.equal(a.ui.nativeActive(), false); assert.equal(a.sent.at(-1).text, 'q');
 });
 
 test('native-only modifier disabling does not leak into Quick Keys', () => {

@@ -20,11 +20,11 @@ Fonts are embedded locally, and the check rejects external HTTP resources.
 DM Sans is the same variable font served by the reference's Google Fonts URL:
 `https://fonts.gstatic.com/s/dmsans/v17/rP2Yp2ywxg089UriI5-g4vlH9VoD8Cmcqbu0-K4.woff2`.
 Its SHA-256 is `9fea608a947e67020c33cad9a6fe3d60c54119dfb8cff87768a8117a15ed7543`.
-It contains a real weight axis; the session heading uses 600. The reference's
-Insert action and regular control labels use 400.
+It contains a real weight axis; the session heading uses 600. Regular control
+labels use 400.
 
-The 30 component snapshots cover Customize, pins, modifier/arrow groups,
-keyboard source, draft row, compose field, Insert, character rows, keyboard bottom row, trackpad, mouse buttons
+The 24 component snapshots cover Customize, pins, modifier/arrow groups,
+keyboard source, character rows, keyboard bottom row, trackpad, mouse buttons
 and dock across Keys/Type/Pointer at 390×844 and 844×390. Exact computed
 typography/color/padding checks accompany <=1px geometry comparisons. Portrait
 Keys/Type and the landscape Type rows also compare offsets within the deck, catching spacing regressions
@@ -37,8 +37,10 @@ simulated framebuffer and production authentication/security copy. Intentional
 production adaptations are explicit in the harness:
 
 - Landscape pins and mouse buttons keep a 44px touch-target floor.
-- Landscape Type preserves full-width modifiers, source switch and draft rows.
+- Landscape Type preserves full-width modifiers, source switch rows.
   Short viewports allow scrolling the keyboard above the fixed dock.
+- Production keys type at once, so the reference's draft/Insert row is hidden on
+  the reference side before measuring.
 - The trackpad's different explanatory `<small>` text is masked on both sides.
 - The landscape trackpad grows to fill the available deck above both click
   buttons. Its original styling is compared at the reference's compact height;

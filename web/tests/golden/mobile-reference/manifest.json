@@ -265,138 +265,12 @@
         "gap": "normal"
       }
     },
-    "390-type-draft.png": {
-      "width": 366,
-      "height": 37,
-      "offset": {
-        "left": 12,
-        "top": 111
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "16px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(38, 40, 36)",
-        "backgroundColor": "rgba(0, 0, 0, 0)",
-        "borderTopColor": "rgb(38, 40, 36)",
-        "borderTopWidth": "0px",
-        "borderRadius": "0px",
-        "paddingTop": "0px",
-        "paddingRight": "0px",
-        "paddingBottom": "0px",
-        "paddingLeft": "0px",
-        "gap": "7px"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      }
-    },
-    "390-type-compose.png": {
-      "width": 309.625,
-      "height": 37,
-      "offset": {
-        "left": 12,
-        "top": 111
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "13px",
-        "fontWeight": "400",
-        "lineHeight": "18.2px",
-        "letterSpacing": "normal",
-        "color": "rgb(70, 83, 51)",
-        "backgroundColor": "rgb(249, 251, 243)",
-        "borderTopColor": "rgb(191, 203, 176)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "8px",
-        "paddingRight": "10px",
-        "paddingBottom": "8px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "13px",
-        "fontWeight": "400",
-        "lineHeight": "18.2px",
-        "letterSpacing": "normal",
-        "color": "rgb(70, 83, 51)",
-        "backgroundColor": "rgb(249, 251, 243)",
-        "borderTopColor": "rgb(191, 203, 176)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "8px",
-        "paddingRight": "10px",
-        "paddingBottom": "8px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      }
-    },
-    "390-type-insert.png": {
-      "width": 49.375,
-      "height": 37,
-      "offset": {
-        "left": 328.625,
-        "top": 111
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      }
-    },
     "390-type-keyboard.png": {
       "width": 366,
       "height": 140,
       "offset": {
         "left": 12,
-        "top": 155
+        "top": 111
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",
@@ -438,7 +312,7 @@
       "height": 44,
       "offset": {
         "left": 12,
-        "top": 299
+        "top": 255
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",
@@ -480,7 +354,7 @@
       "height": 68,
       "offset": {
         "left": 12,
-        "top": 389.796875
+        "top": 345.796875
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",
@@ -895,138 +769,12 @@
         "gap": "normal"
       }
     },
-    "844-type-draft.png": {
-      "width": 820,
-      "height": 29,
-      "offset": {
-        "left": 12,
-        "top": 95
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "16px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(38, 40, 36)",
-        "backgroundColor": "rgba(0, 0, 0, 0)",
-        "borderTopColor": "rgb(38, 40, 36)",
-        "borderTopWidth": "0px",
-        "borderRadius": "0px",
-        "paddingTop": "0px",
-        "paddingRight": "0px",
-        "paddingBottom": "0px",
-        "paddingLeft": "0px",
-        "gap": "7px"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      }
-    },
-    "844-type-compose.png": {
-      "width": 760.671875,
-      "height": 29,
-      "offset": {
-        "left": 12,
-        "top": 95
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "12px",
-        "fontWeight": "400",
-        "lineHeight": "16.8px",
-        "letterSpacing": "normal",
-        "color": "rgb(70, 83, 51)",
-        "backgroundColor": "rgb(249, 251, 243)",
-        "borderTopColor": "rgb(191, 203, 176)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "4px",
-        "paddingRight": "8px",
-        "paddingBottom": "4px",
-        "paddingLeft": "8px",
-        "gap": "normal"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "12px",
-        "fontWeight": "400",
-        "lineHeight": "16.8px",
-        "letterSpacing": "normal",
-        "color": "rgb(70, 83, 51)",
-        "backgroundColor": "rgb(249, 251, 243)",
-        "borderTopColor": "rgb(191, 203, 176)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "4px",
-        "paddingRight": "8px",
-        "paddingBottom": "4px",
-        "paddingLeft": "8px",
-        "gap": "normal"
-      }
-    },
-    "844-type-insert.png": {
-      "width": 52.328125,
-      "height": 29,
-      "offset": {
-        "left": 779.671875,
-        "top": 95
-      },
-      "styles": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      },
-      "button": {
-        "fontFamily": "\"DM Sans\", system-ui, sans-serif",
-        "fontSize": "9px",
-        "fontWeight": "400",
-        "lineHeight": "normal",
-        "letterSpacing": "normal",
-        "color": "rgb(255, 255, 255)",
-        "backgroundColor": "rgb(101, 120, 75)",
-        "borderTopColor": "rgb(222, 223, 216)",
-        "borderTopWidth": "1px",
-        "borderRadius": "6px",
-        "paddingTop": "0px",
-        "paddingRight": "10px",
-        "paddingBottom": "0px",
-        "paddingLeft": "10px",
-        "gap": "normal"
-      }
-    },
     "844-type-keyboard.png": {
       "width": 820,
       "height": 99,
       "offset": {
         "left": 12,
-        "top": 128
+        "top": 95
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",
@@ -1068,7 +816,7 @@
       "height": 31,
       "offset": {
         "left": 12,
-        "top": 230
+        "top": 197
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",
@@ -1110,7 +858,7 @@
       "height": 51,
       "offset": {
         "left": 12,
-        "top": 243
+        "top": 232
       },
       "styles": {
         "fontFamily": "\"DM Sans\", system-ui, sans-serif",

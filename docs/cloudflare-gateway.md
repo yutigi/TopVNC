@@ -787,13 +787,13 @@ background. Afterwards, read the `/ws` CPU times in Workers analytics.
   keys** saves your choices. **Win** is a one-shot modifier like Ctrl, for chords
   such as Win+arrow. **Fn** opens function and navigation keys; if Fn is not
   pinned, **Fn keys** in the hint row opens them instead.
-- **Type** opens TopVNC's custom keyboard by default. Characters form a local
-  draft (up to 2000 UTF-16 units); **Insert** sends it, split into bounded Unicode
-  chunks, and **✕** clears it without sending. Messages about the controls appear
-  briefly over the remote view while Type or FPS hides the deck heading. Enter inserts a nonempty draft, otherwise sends Return. Hold Backspace
-  to erase repeatedly. Ctrl/Alt/Shift apply to the next key/chord; Shift labels
-  match the next character. Ctrl/Alt shortcuts send keys without inserting the
-  draft. Hardware keys still use physical positions, including one-shot modifiers.
+- **Type** opens TopVNC's custom keyboard by default. Each key is sent to the
+  host as soon as you touch it; there is no draft or Insert step. Messages about
+  the controls appear briefly over the remote view while Type or FPS hides the
+  deck heading. Enter sends Return. Hold Backspace to erase repeatedly.
+  Ctrl/Alt/Shift apply to the next key/chord; Shift labels match the next
+  character. Ctrl/Alt shortcuts send keys instead of text. Hardware keys still
+  use physical positions, including one-shot modifiers.
 - **Languages**: tap the keyboard globe to cycle profiles; hold for 350 ms, slide
   to an entry and lift to choose. Lifting over the globe keeps the menu open;
   lifting outside cancels. Arrow keys and assistive activation open the same menu.
