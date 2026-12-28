@@ -19,7 +19,8 @@ tracked source are read-only for this work.
 - Work is isolated on `feat/web-reference-ui`.
 - Mobile Keys matches the reference structure: four pinned shortcuts, a 2×3
   key/modifier group beside inverted-T arrows, a hint row and a four-slot dock.
-- Type matches the reference source switch, compose/Insert row, staggered
+- Type matches the reference source switch (its compose/Insert row was removed
+  on 2026-12-28 so keys type at once), staggered
   keyboard, globe/symbol/space/backspace/return row and language editor entry.
 - Pointer uses the reference trackpad and separate mouse buttons. FPS controls
   overlay the remote view while keeping the dock and session actions reachable.

@@ -131,7 +131,6 @@ try {
         await evaluate(`document.querySelector('#keyboard-languages').scrollIntoView({block:'nearest'})`); await frame();
         assert.ok(await evaluate(`(()=>{const r=document.querySelector('#keyboard-languages').getBoundingClientRect(), dock=document.querySelector('.thumb-dock').getBoundingClientRect();return r.width>=44&&r.height>=${keyHeight}&&r.bottom<=dock.top;})()`));
         await evaluate(`document.querySelector('.control-groups').scrollTop=0`); await frame();
-        assert.ok(await evaluate(`(()=>{const r=document.querySelector('#insert-text').getBoundingClientRect(),deck=document.querySelector('#control-deck').getBoundingClientRect();return r.width>=48&&r.height>=29&&r.top>=deck.top&&r.bottom<=deck.bottom;})()`), `Insert not visible at ${size.width}x${size.height}`);
       }
       if (mode === 'pointer') {
         await checkPointerFill();
@@ -232,6 +231,16 @@ try {
   assert.deepEqual(await evaluate('sent.map(m=>[m.keysym,m.down])'), [[65507,true],[99,true],[99,false],[65507,false]]);
   await evaluate(`sent.length=0;document.querySelector('.type-modifiers [data-mod="Ctrl"]').click();window.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyC',key:'c',cancelable:true}));document.querySelector('#show-menu').dispatchEvent(new KeyboardEvent('keyup',{code:'KeyC',key:'c',bubbles:true,cancelable:true}));`);
   assert.deepEqual(await evaluate('sent.map(m=>[m.kind,m.keysym??m.code,m.down])'), [['keysym',65507,true],['code','KeyC',true],['code','KeyC',false],['keysym',65507,false]]);
+  // Real touches type on touch-down, before release, including overlapping thumbs.
+  const keys = await evaluate(`['h','i'].map((c,id)=>{let r=document.querySelector('[data-character="'+c+'"]').getBoundingClientRect();return{id,x:r.x+r.width/2,y:r.y+r.height/2};})`);
+  await evaluate('sent.length=0');
+  await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [keys[0]] });
+  assert.deepEqual(await evaluate('sent.map(m=>m.text)'), ['h']);
+  await cdp('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: keys });
+  assert.deepEqual(await evaluate('sent.map(m=>m.text)'), ['h', 'i']);
+  await cdp('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); await frame();
+  assert.deepEqual(await evaluate('sent.map(m=>m.text)'), ['h', 'i']);
+  assert.equal(await evaluate(`document.querySelectorAll('.is-pressed').length`), 0);
   await click('#customize-button');
   await evaluate(`[...document.querySelectorAll('#sheet-content button')].find(b=>b.textContent==='Your keys').click();let f=document.querySelector('.custom-key-form');f.querySelector('input').value='Hello';f.querySelector('select').value='text';f.querySelector('select').dispatchEvent(new Event('change'));f.querySelector('textarea').value='ไทย 日本';f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));`);
   await click('#close-sheet');
