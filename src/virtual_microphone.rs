@@ -256,10 +256,8 @@ mod tests {
             ("TOPVNC_PROPERTY_SAMPLES", SAMPLES_PROPERTY),
             ("TOPVNC_MICROPHONE_VERSION", VERSION),
         ] {
-            assert!(
-                header.contains(&format!("#define {name} {value}\n")),
-                "{name}"
-            );
+            let definition = format!("#define {name} {value}");
+            assert!(header.lines().any(|line| line == definition), "{name}");
         }
         let limit = header
             .lines()
