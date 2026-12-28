@@ -14,9 +14,11 @@ client changes, custom conversion engine, performance or platform support claim.
 
 - A stable Keys / Type / Pointer / Enter dock works in portrait and landscape.
   Primary controls have 44 CSS pixel targets and decks leave remote viewing space.
-- Type defaults to a custom keyboard with a local draft and explicit Insert.
+- Type defaults to a custom keyboard. Each key acts on touch-down and is sent at
+  once, with no local draft or Insert step (changed 2026-12-28; the first version
+  composed a draft). Overlapping touches each type once.
   Ctrl/Alt/Shift apply once to the next key/chord; Shift labels match output.
-  Control chords never insert the draft. Native input retains the existing
+  Control chords send keys, never text. Native input retains the existing
   beforeinput/input/composition deduplication, with custom modifiers disabled.
 - The keyboard globe cycles editable language profiles on tap. A 350 ms hold,
   slide and release selects from an anchored, accessible menu; releasing on the

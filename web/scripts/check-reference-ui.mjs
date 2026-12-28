@@ -34,6 +34,8 @@ const bundled = await build({
 // original CSS, DOM, text and interaction. The production framebuffer is separate.
 const viewport = `body{margin:0}.workbench-header,.project-nav,.inspector,.canvas-heading,.stage-ruler,.preview-caption,.scenario-bar,.workbench-footer,.device-status,.home-indicator,.callout{display:none!important}
 .workbench,.canvas-area,.preview-stage{display:contents!important}
+/* Deliberate product change: production keys type at once, with no draft row. */
+.compose-wrap{display:none!important}
 #device.device{position:fixed;inset:0;width:100%;height:100dvh;max-width:none;border:0;border-radius:0;box-shadow:none;transition:none}`;
 let reference = read(referenceFiles[0]).replace(/<link rel="stylesheet"[^>]+>/gu, '').replace(/<script type="module"[^>]+><\/script>/gu, '');
 reference = reference.replace('</head>', `<style>${fonts}\n${css}\n${viewport}</style></head>`)
@@ -46,7 +48,7 @@ const props = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpac
   'borderTopColor', 'borderTopWidth', 'borderRadius', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'gap'];
 const components = {
   keys: [['customize', '#customize-button'], ['pins', '.pin-row'], ['quick-controls', '.quick-controls'], ['dock', '.thumb-dock']],
-  type: [['modifiers', '.type-modifiers'], ['source', '.type-toolbar', '.input-source'], ['draft', '.compose-wrap', '.draft-row'], ['compose', '#compose'], ['insert', '#insert-text'], ['keyboard', '#keyboard-rows'], ['keyboard-bottom', '.keyboard-bottom'], ['dock', '.thumb-dock']],
+  type: [['modifiers', '.type-modifiers'], ['source', '.type-toolbar', '.input-source'], ['keyboard', '#keyboard-rows'], ['keyboard-bottom', '.keyboard-bottom'], ['dock', '.thumb-dock']],
   pointer: [['trackpad', '#trackpad'], ['mouse-buttons', '.mouse-buttons', '.pointer-buttons'], ['dock', '.thumb-dock']],
 };
 const failures = [], report = [];

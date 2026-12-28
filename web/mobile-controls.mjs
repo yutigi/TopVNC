@@ -34,7 +34,7 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
   let customization; let switcher; let toastTimer;
   let eraseTimer; let erasing;
   let track; const pointerButtons = new Map();
-  const pad = $('#trackpad'); const draft = $('#compose');
+  const pad = $('#trackpad');
   const userAgent = globalThis.navigator?.userAgent ?? '';
   const os = /iPad|iPhone|iPod/u.test(userAgent) || (/Mac/u.test(userAgent) && globalThis.navigator?.maxTouchPoints > 1) ? 'iOS'
     : /Android/u.test(userAgent) ? 'Android' : /Windows/u.test(userAgent) ? 'Windows' : /Mac/u.test(userAgent) ? 'macOS' : /Linux/u.test(userAgent) ? 'Linux' : 'device';
@@ -96,16 +96,19 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
       else feedback('Choose a single character for a modifier chord.');
       return;
     }
-    if (draft.value.length + value.length <= 2000) draft.value += value;
-    else feedback('Insert or clear the draft before adding more text (2000 characters).');
-    sender.clearModifiers();
+    sender.text(value);
   }
-  function insert() {
-    if (!active() || composing) return;
-    if (sender.modifiers.size) { press('Enter'); return; }
-    if (mode === 'type' && source === 'custom' && draft.value) {
-      if (sender.text(draft.value)) draft.value = '';
-    } else press('Enter');
+  // Keyboard keys act on touch-down, like an OS keyboard. Waiting for click
+  // delays each key until release and drops keys when two thumbs overlap.
+  // Clicks without a pointer (detail 0) come from keyboards and assistive tools.
+  function onPress(node, action) {
+    const lift = () => node.classList.remove('is-pressed');
+    node.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      event.preventDefault(); node.classList.add('is-pressed'); action();
+    });
+    for (const name of ['pointerup', 'pointercancel', 'pointerleave']) node.addEventListener(name, lift);
+    node.addEventListener('click', event => { if (event.detail === 0) action(); });
   }
   function renderKeyboard() {
     const shifted = sender.modifiers.has('Shift');
@@ -121,13 +124,14 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
         const shift = el('button', '⇧', 'keyboard-shift'); shift.dataset.mod = 'Shift';
         shift.setAttribute('aria-label', 'Keyboard Shift'); shift.setAttribute('aria-pressed', String(shifted));
         shift.disabled = source === 'native' && mode === 'type';
+        onPress(shift, () => { if (active() && !composing) sender.toggle('Shift'); });
         row.append(shift);
       }
       keys.forEach((character, column) => {
         const value = shifted && !symbols ? (profile().id === 'th' && !profile().rows ? THAI_SHIFT[index][column] : character.toLocaleUpperCase()) : character;
         const key = el('button', value, 'character-key'); key.dataset.character = value;
         if (column === Math.ceil(keys.length / 2)) key.classList.add('split-start');
-        key.addEventListener('click', () => addCharacter(value)); row.append(key);
+        onPress(key, () => addCharacter(value)); row.append(key);
       });
       $('#keyboard-rows').append(row);
     });
@@ -135,7 +139,7 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
     $('#symbol-keyboard').setAttribute('aria-pressed', String(symbols));
     $('#keyboard-space').textContent = profile().name;
     $('#keyboard-languages').setAttribute('aria-label', `Keyboard language: ${profile().name}. Tap to cycle; hold to choose.`);
-    draft.lang = profile().tag;
+    $('#keyboard-rows').lang = profile().tag;
     $('#typing-help').textContent = source === 'native'
       ? 'Native input sends committed text directly. Use your OS globe for languages; your OS controls keyboard visibility.'
       : ['zh', 'ja'].includes(profile().id)
@@ -146,7 +150,6 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
     if (!canChange()) { feedback('Finish composing before changing input source.'); return; }
     transition(); source = next;
     $('#custom-keyboard-panel').hidden = next !== 'custom';
-    $('#local-draft-panel').hidden = next !== 'custom';
     $('#native-input-panel').hidden = next !== 'native';
     for (const name of ['custom', 'native']) $(`#${name}-keyboard`).setAttribute('aria-pressed', String(next === name));
     renderKeyboard();
@@ -258,38 +261,32 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
   root.querySelectorAll('[data-mode]').forEach(node => node.addEventListener('click', () => setMode(node.dataset.mode)));
   root.addEventListener('click', event => {
     const modifier = event.target.closest('[data-mod]');
-    if (modifier && active() && !composing && !(mode === 'type' && source === 'native')) sender.toggle(modifier.dataset.mod);
+    // The on-screen keyboard's own Shift is handled on touch-down by onPress.
+    if (modifier && !modifier.classList.contains('keyboard-shift') && active() && !composing && !(mode === 'type' && source === 'native')) sender.toggle(modifier.dataset.mod);
     const key = event.target.closest('[data-mobile-key]'); if (key) press(key.dataset.mobileKey);
   });
-  // Retain draft/native focus while tapping custom controls, without blocking
+  // Retain native focus while tapping custom controls, without blocking
   // inputs in the customization dialog or buttons' keyboard activation.
   $('#control-deck').addEventListener('pointerdown', event => { if (event.target.closest('button')) event.preventDefault(); });
-  $('.dock-enter').addEventListener('click', insert);
-  $('#insert-text').addEventListener('click', insert);
-  $('#keyboard-return').addEventListener('click', insert);
+  $('.dock-enter').addEventListener('click', () => press('Enter'));
+  onPress($('#keyboard-return'), () => press('Enter'));
   $('#edit-pins').addEventListener('click', () => openSheet('Your pinned keys', buildPins));
-  $('#keyboard-space').addEventListener('click', () => addCharacter(' '));
-  function backspace() {
-    if (!active() || composing) return;
-    if (sender.modifiers.size) press('Backspace');
-    else if (draft.value) draft.value = [...draft.value].slice(0, -1).join('');
-    else press('Backspace');
-  }
+  onPress($('#keyboard-space'), () => addCharacter(' '));
   function stopErase() { window.clearTimeout(eraseTimer); eraseTimer = undefined; erasing = undefined; }
   function repeatErase() {
     if (erasing === undefined || !active() || mode !== 'type' || source !== 'custom' || composing) { stopErase(); return; }
-    backspace(); eraseTimer = window.setTimeout(repeatErase, 70);
+    press('Backspace'); eraseTimer = window.setTimeout(repeatErase, 70);
   }
   const eraseKey = $('#keyboard-backspace');
   eraseKey.addEventListener('pointerdown', event => {
     if (!active() || composing || source !== 'custom') return;
     event.preventDefault(); stopErase(); eraseKey.setPointerCapture(event.pointerId);
-    const chord = sender.modifiers.size > 0; backspace();
+    const chord = sender.modifiers.size > 0; press('Backspace');
     if (!chord) { erasing = event.pointerId; eraseTimer = window.setTimeout(repeatErase, 350); }
   });
-  eraseKey.addEventListener('click', event => { if (event.detail === 0) backspace(); });
+  eraseKey.addEventListener('click', event => { if (event.detail === 0) press('Backspace'); });
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) eraseKey.addEventListener(name, event => { if (erasing === event.pointerId) stopErase(); });
-  $('#symbol-keyboard').addEventListener('click', () => { symbols = !symbols; renderKeyboard(); });
+  onPress($('#symbol-keyboard'), () => { symbols = !symbols; renderKeyboard(); });
   $('#custom-keyboard').addEventListener('click', () => setSource('custom'));
   $('#native-keyboard').addEventListener('click', () => setSource('native'));
   $('#show-keyboard').addEventListener('click', () => { setMode('type'); });
@@ -333,6 +330,6 @@ export function createMobileControls({ root, keyboard, storage, active, input, b
     release, tap: press, clearModifiers: sender.clearModifiers,
     beginPhysical: sender.beginPhysical, endPhysical: sender.endPhysical,
     nativeActive: () => source === 'native' && mode === 'type',
-    closed() { release(); composing = false; draft.value = ''; closeSheet(); },
+    closed() { release(); composing = false; closeSheet(); },
   };
 }
