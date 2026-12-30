@@ -230,9 +230,9 @@ npm --prefix gateway/cloudflare/worker run deploy
 The check command works on feature branches without publishing. Deployment
 requires a clean `main` checkout matching the current `origin/main`. If this
 worktree has no local config, append `-- --config "D:/path/to/wrangler.local.toml"`
-to use an existing one. GitHub Actions runs checks only. See the
-[manual deployment guide](docs/cloudflare-gateway.md#manual-deployment) for setup,
-verification and rollback.
+to use an existing one. GitHub Actions also deploys after checks pass on `main`.
+See the [deployment guide](docs/cloudflare-gateway.md#automatic-deployment) for
+setup, verification and rollback.
 
 ### Set up multiple machines on one website
 

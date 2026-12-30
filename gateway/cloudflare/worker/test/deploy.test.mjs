@@ -167,3 +167,13 @@ for (const [mode, makeConfig, expectedPaths] of [
     }
   });
 }
+
+test("CI reports a failed WebSocket check without logging the machine ID", async () => {
+  const vars = prepare(multiHostFixture()).vars;
+  await assert.rejects(verifyAccess(vars, async (url) => (
+    url.pathname.startsWith("/ws/")
+      ? new Response(null, { status: 401 })
+      : new Response(null, { status: 302, headers: { location: `${vars.ACCESS_ISSUER}/cdn-cgi/access/login/example.workers.dev` } })
+  ), { redactHostIds: true }), (error) => error.message ===
+    "Access protection check failed for /ws/<host>: expected a 302 to the configured Access login.");
+});
