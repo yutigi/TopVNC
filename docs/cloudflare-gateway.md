@@ -291,11 +291,28 @@ With the JavaScript Worker, `deploy:check` also runs the Worker's tests
 649.51 KiB. `npm run deploy` itself last ran live on 2026-10-31 (versions
 `9e792e97` and `31ffb4b5`), with the Rust Worker and the Phase 0 Worker name.
 
+## Automatic deployment
+
+Each push to `main`, including merged pull requests, runs CI. After the
+format, Rust, browser UI and Worker checks pass, GitHub Actions deploys the
+Worker and the browser assets built and tested for that commit. Run **CI**
+manually on `main` to retry a deployment. The deploy job confirms that
+`main` still points to that commit, runs a Wrangler dry run, and checks
+anonymous Access redirects before and after publishing.
+
+Configure the `cloudflare-production` GitHub environment to allow deployments
+from the `main` branch. Add these environment secrets:
+
+- `CLOUDFLARE_API_TOKEN` is a Cloudflare Workers deployment token scoped to the
+  production account.
+- `CLOUDFLARE_WRANGLER_CONFIG` is the existing Worker configuration as JSON,
+  including the account ID, Worker name, Access settings, and private VPC
+  bindings. Keep the secret in sync when adding or changing machines.
+
 ## Manual deployment
 
-GitHub Actions runs CI only. Publishing is an explicit local command using
-your existing Wrangler sign-in and ignored local configuration. No deployment
-token or account configuration needs to be stored in GitHub.
+Use the local helper to validate a branch or publish with your existing
+Wrangler sign-in and ignored local configuration.
 
 From the repository root:
 
