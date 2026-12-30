@@ -43,8 +43,20 @@ pub enum Compression {
 /// RFB JPEG quality level (0-9) used with Tight unless `--quality` sets one.
 pub const DEFAULT_JPEG_QUALITY: u8 = 6;
 
+/// The session's sound, as the overlay shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioView {
+    pub offer: topvnc::AudioSet,
+    /// What the user turned on.
+    pub on: topvnc::AudioSet,
+    /// The microphone is open.
+    pub microphone_live: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Of the running session; nothing is on outside one.
+    pub audio: AudioView,
     pub tls: topvnc::transport::TlsOptions,
     pub performance: PerformanceMode,
     pub motion: MotionPresentation,
@@ -85,6 +97,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            audio: AudioView::default(),
             tls: Default::default(),
             performance: PerformanceMode::Standard,
             motion: MotionPresentation::Smooth,
@@ -2672,24 +2685,56 @@ pub const LIVE_MOTION_IMMEDIATE: Box2 = Box2 {
     w: 190,
     h: 24,
 };
+const AUDIO_MISSING: &str = "AUDIO: NOT OFFERED BY HOST";
+const MICROPHONE_MISSING: &str = "MIC: NO VIRTUAL CABLE ON HOST";
+pub const LIVE_SOUND: Box2 = Box2 {
+    x: 24,
+    y: 636,
+    w: 190,
+    h: 24,
+};
+pub const LIVE_MICROPHONE: Box2 = Box2 {
+    x: 226,
+    y: 636,
+    w: 190,
+    h: 24,
+};
 pub const LIVE_DEBUG: Box2 = Box2 {
     x: 24,
-    y: 656,
+    y: 666,
     w: 132,
-    h: 42,
+    h: 32,
 };
 pub const LIVE_CLIPBOARD: Box2 = Box2 {
     x: 160,
-    y: 656,
+    y: 666,
     w: 120,
-    h: 42,
+    h: 32,
 };
 pub const DISCONNECT: Box2 = Box2 {
     x: 284,
-    y: 656,
+    y: 666,
     w: 132,
-    h: 42,
+    h: 32,
 };
+
+/// The badge shown for as long as the microphone is live, or `None` when the
+/// window has no room for it; the title says so, too.
+pub fn microphone_badge((width, height): (usize, usize)) -> Option<Box2> {
+    let (w, h) = (124, 28);
+    (width >= w + 24 && height >= h + 24).then(|| Box2 {
+        x: width - w - 12,
+        y: 12,
+        w,
+        h,
+    })
+}
+
+pub fn draw_microphone_badge(canvas: &mut Canvas<'_>, area: Box2) {
+    canvas.fill(area, ERROR);
+    canvas.frame(area, TEXT);
+    canvas.text(area.x + 9, area.y + 7, "MIC LIVE", BG, 2);
+}
 const SLIDER_LEFT: usize = 36;
 const SLIDER_RIGHT: usize = 404;
 
@@ -2955,6 +3000,38 @@ pub fn overlay(
         },
         config.debug,
     );
+    // Both switches are always there; one that cannot be used says why.
+    let mut switch = |area: Box2, offered: bool, on: bool, label: &str, missing: &str| {
+        if offered {
+            canvas.button(area, label, on);
+        } else {
+            canvas.frame(area, BORDER);
+            canvas.text(area.x + 8, area.y + 8, missing, MUTED, 1);
+        }
+    };
+    let audio = config.audio;
+    switch(
+        LIVE_SOUND,
+        audio.offer.sound,
+        audio.on.sound,
+        if audio.on.sound {
+            "AUDIO: ON"
+        } else {
+            "AUDIO: OFF"
+        },
+        AUDIO_MISSING,
+    );
+    switch(
+        LIVE_MICROPHONE,
+        audio.offer.microphone,
+        audio.on.microphone,
+        match (audio.on.microphone, audio.microphone_live) {
+            (_, true) => "MIC: LIVE",
+            (true, false) => "MIC: STARTING",
+            (false, false) => "MIC: OFF",
+        },
+        MICROPHONE_MISSING,
+    );
     // Lit while text is shared.
     canvas.button(LIVE_CLIPBOARD, "CLIPBOARD", config.clipboard);
     canvas.button(DISCONNECT, "DISCONNECT", false);
@@ -3085,6 +3162,17 @@ mod tests {
             assert!(LIVE_MOTION_SMOOTH.y + LIVE_MOTION_SMOOTH.h < 552);
             assert!(LIVE_MOTION_SMOOTH.x + LIVE_MOTION_SMOOTH.w < LIVE_MOTION_IMMEDIATE.x);
         }
+    }
+
+    #[test]
+    fn the_microphone_badge_fits_or_is_left_out() {
+        for size in [(440, 200), (1280, 720), (3840, 2160)] {
+            let badge = microphone_badge(size).unwrap();
+            assert!(badge.x + badge.w <= size.0);
+            assert!(badge.y + badge.h <= size.1);
+        }
+        assert!(microphone_badge((100, 100)).is_none());
+        assert!(Config::default().audio.on.is_empty());
     }
 
     #[test]
@@ -3482,6 +3570,22 @@ mod tests {
         ] {
             assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
             assert!(area.y + area.h < LIVE_DISPLAY_ROW.y);
+        }
+        // Sound has its own row between the button size and the last one.
+        for (area, name) in [
+            (LIVE_SOUND, "AUDIO: OFF"),
+            (LIVE_MICROPHONE, "MIC: STARTING"),
+        ] {
+            assert!(12 + name.len() * 12 <= area.w, "{name} overflows");
+            assert!(area.y > SCALE_SLIDER.y + SCALE_SLIDER.h);
+            assert!(area.y + area.h < LIVE_DEBUG.y);
+        }
+        const { assert!(LIVE_SOUND.x + LIVE_SOUND.w < LIVE_MICROPHONE.x) };
+        for (area, reason) in [
+            (LIVE_SOUND, AUDIO_MISSING),
+            (LIVE_MICROPHONE, MICROPHONE_MISSING),
+        ] {
+            assert!(8 + reason.len() * 6 <= area.w, "{reason} overflows");
         }
         // The last row holds three buttons side by side.
         let last = [

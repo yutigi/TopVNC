@@ -356,6 +356,9 @@ impl ClientSession {
                 // pictures to show.
                 ServerMessage::WindowList(_)
                 | ServerMessage::WindowPreviewOffer
+                // The browser client has no sound yet.
+                | ServerMessage::AudioOffer(_)
+                | ServerMessage::Sound(_)
                 | ServerMessage::WindowPreview { .. } => {}
                 ServerMessage::CaptureStatus(status) => {
                     if running.input.capture_status() != status {

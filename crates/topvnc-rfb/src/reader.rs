@@ -10,16 +10,17 @@ use crate::host_windows::{
     decode_window_preview, parse_window_list, parse_window_status, valid_preview_size,
 };
 use crate::protocol::{
-    CAPTURE_STATUS_ENCODING, CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING,
-    EXTENDED_MOUSE_BUTTONS_ENCODING, FENCE_MESSAGE, INPUT_STATUS_ENCODING,
-    MAX_EXTENDED_CUT_TEXT_BYTES, MAX_FENCE_PAYLOAD, MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS,
-    MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES, MAX_WINDOW_PREVIEW_BYTES,
-    POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING, SERVE_SCALE_ENCODING,
-    SERVE_WINDOW_ENCODING, WINDOW_LIST_KIND, WINDOW_PREVIEW_ENCODING, ZLIB_ENCODING,
+    AUDIO_ENCODING, AUDIO_MESSAGE, AUDIO_SOUND_OPERATION, CAPTURE_STATUS_ENCODING,
+    CONTINUOUS_UPDATES_MESSAGE, DESKTOP_SIZE_ENCODING, EXTENDED_MOUSE_BUTTONS_ENCODING,
+    FENCE_MESSAGE, INPUT_STATUS_ENCODING, MAX_EXTENDED_CUT_TEXT_BYTES, MAX_FENCE_PAYLOAD,
+    MAX_FRAMEBUFFER_PIXELS, MAX_HOST_WINDOWS, MAX_SERVER_CUT_TEXT_BYTES, MAX_WINDOW_LIST_BYTES,
+    MAX_WINDOW_PREVIEW_BYTES, POINTER_MOTION_CHANGE_ENCODING, RAW_ENCODING, SERVE_DISPLAY_ENCODING,
+    SERVE_SCALE_ENCODING, SERVE_WINDOW_ENCODING, SOUND_BLOCK_BYTES, WINDOW_LIST_KIND,
+    WINDOW_PREVIEW_ENCODING, ZLIB_ENCODING,
 };
 use crate::{
-    CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow, WindowPreview,
-    invalid, tight, validate_framebuffer_size,
+    AudioSet, CaptureStatus, Encoding, HostWindow, InputStatus, ServedDisplays, ServedWindow,
+    WindowPreview, invalid, tight, validate_framebuffer_size,
 };
 use std::io::{self, Read};
 use std::ops::Range;
@@ -76,6 +77,10 @@ pub enum ServerMessage<'a> {
     CaptureStatus(CaptureStatus),
     /// Whether the host's operating system accepts its injected input.
     InputStatus(InputStatus),
+    /// The sound the host offers, which may change during a session.
+    AudioOffer(AudioSet),
+    /// A block of host sound, for [`crate::decode_sound`].
+    Sound(&'a [u8; SOUND_BLOCK_BYTES]),
     /// The server asks for relative pointer motion, or absolute positions.
     PointerMode {
         relative: bool,
@@ -121,6 +126,8 @@ enum Parsed {
     },
     CaptureStatus(CaptureStatus),
     InputStatus(InputStatus),
+    AudioOffer(AudioSet),
+    Sound,
     PointerMode(bool),
     ExtendedMouseButtons,
     Rect {
@@ -389,6 +396,7 @@ impl MessageReader {
                     | Parsed::WindowPreview { .. }
                     | Parsed::CaptureStatus(_)
                     | Parsed::InputStatus(_)
+                    | Parsed::AudioOffer(_)
                     | Parsed::PointerMode(_)
                     | Parsed::ExtendedMouseButtons
                     | Parsed::Rect { .. }
@@ -428,6 +436,12 @@ impl MessageReader {
                 },
                 Parsed::CaptureStatus(status) => ServerMessage::CaptureStatus(status),
                 Parsed::InputStatus(status) => ServerMessage::InputStatus(status),
+                Parsed::AudioOffer(offer) => ServerMessage::AudioOffer(offer),
+                Parsed::Sound => ServerMessage::Sound(
+                    self.buffer[slice(4..4 + SOUND_BLOCK_BYTES)]
+                        .first_chunk()
+                        .expect("the slice is one block long"),
+                ),
                 Parsed::PointerMode(relative) => ServerMessage::PointerMode { relative },
                 Parsed::ExtendedMouseButtons => ServerMessage::ExtendedMouseButtons,
                 Parsed::Rect {
@@ -516,6 +530,17 @@ impl MessageReader {
                             payload: 9..9 + length,
                         })
                     }
+                    AUDIO_MESSAGE => {
+                        if data.len() < 4 {
+                            return Ok(Step::Need(4));
+                        }
+                        if data[1] != AUDIO_SOUND_OPERATION
+                            || usize::from(be16(&data[2..4])) != SOUND_BLOCK_BYTES
+                        {
+                            return Err(invalid("invalid audio message"));
+                        }
+                        need(4 + SOUND_BLOCK_BYTES, &|| Parsed::Sound)
+                    }
                     _ => Err(invalid("unknown server message type")),
                 }
             }
@@ -580,6 +605,13 @@ impl MessageReader {
                     return Err(invalid("invalid input status"));
                 }
                 return pseudo(Parsed::InputStatus(InputStatus::from_code(x)));
+            }
+            AUDIO_ENCODING => {
+                // Newer hosts may offer more; what is unknown is ignored.
+                let offer = AudioSet::from_code((x & 3) as u8)
+                    .filter(|_| y == 0 && width == 0 && height == 0)
+                    .ok_or_else(|| invalid("invalid audio offer"))?;
+                return pseudo(Parsed::AudioOffer(offer));
             }
             POINTER_MOTION_CHANGE_ENCODING => return pseudo(Parsed::PointerMode(x == 0)),
             EXTENDED_MOUSE_BUTTONS_ENCODING => return pseudo(Parsed::ExtendedMouseButtons),

@@ -35,6 +35,7 @@ TopVNC can also serve a Windows or macOS display over RFB 3.8. The reusable serv
 - **Multiple host displays** on Windows hosts: serve the primary display, a chosen one, or all of them side by side, switch between them from the viewer, and follow monitors that are unplugged, plugged in, or made primary.
 - **One app window instead of the desktop** (experimental) on Windows hosts: choose an open window in the viewer, from a list or from cards with a picture of each window, and receive only that window, without the ones covering it. Remote control of a chosen window and the effect on bandwidth and latency have not been validated yet; see [`specs/026-window-streaming/spec.md`](specs/026-window-streaming/spec.md) and [`specs/027-window-preview-cards/spec.md`](specs/027-window-preview-cards/spec.md).
 - **Copy and paste of text** in both directions between the viewer and the host, in any script, in the native viewer and the browser client. Live validation is pending; see [`specs/028-clipboard-sharing/spec.md`](specs/028-clipboard-sharing/spec.md).
+- **Host sound and microphone forwarding** (experimental), from Windows hosts to the native viewer: hear the remote computer, and use this computer's microphone in its apps through a virtual audio cable. Host sound is on by default; the microphone is off until you turn it on. Calls have not been tested yet; see [`specs/030-audio-forwarding/spec.md`](specs/030-audio-forwarding/spec.md).
 - **Saved connection details** with platform-specific password storage.
 - **Experimental Windows and macOS server modes**, started from the app's Server tab or with `--serve`, with display capture, resolution-change handling, remote keyboard/mouse input, clipboard sync, and password authentication; live validation is pending.
 - **Windows helper tabs** for the work-server launcher, read-only network diagnostics, and scoped firewall preview, set, and reset actions, with paged reports and copyable commands.
@@ -336,6 +337,8 @@ remain pending.
 | Game mouse: Auto lock / Off | **Off** never locks the pointer: the viewer stops offering relative motion and the server sends absolute positions. |
 | F8 button size | Adjust the on-screen buttons from 0.5× to 2.0×. |
 | F8 → Clipboard | **On**, the default, shares copied text with the host: text copied here can be pasted there while the viewer has focus, and text copied on the host is put on this computer's clipboard. Text only, up to 1 MiB. Older TopVNC hosts receive only text that fits Latin-1. Switch it **Off** to keep both clipboards separate, for example when you copy passwords here. TopVNC saves this preference. |
+| F8 → Audio | Hear what a Windows host plays. **On** by default. Turn it off here, and TopVNC remembers that for the host. Needs a host password, like Apps. Uses about 0.4 Mbit/s while on, and nothing while off. |
+| F8 → Mic | Let apps on the host hear this computer's microphone. **Off** at the start of every session, including after a reconnect; turning on host audio never turns it on. **MIC LIVE** stays on screen for as long as it is open. The host needs a virtual audio cable such as [VB-CABLE](https://vb-audio.com/Cable/); choose **CABLE Output** as the microphone in the app on the host. Without one, F8 says that the host has no virtual microphone. Use headphones, since there is no echo cancellation. |
 | F8 → Debug | Toggle **DEBUG: OFF/ON**. Off by default: the title shows a shortened desktop name and rendered FPS. On shows the detailed performance counters. This does not enable input logging. |
 | Disconnect | Return to the connection form. |
 
@@ -555,6 +558,10 @@ with Ctrl+C. See [the preview guide](design/README.md) for controls and port opt
 | [`src/presentation.rs`](src/presentation.rs) | Platform-neutral incremental frame mailbox and bounded frame-pacing statistics. |
 | [`src/session_render.rs`](src/session_render.rs) | Dedicated session render worker, separate from input and protocol decoding. |
 | [`src/ui.rs`](src/ui.rs) | Connect, Server, Web, Work, Network, Firewall, and Service tabs and in-session settings UI. |
+| [`src/session_audio.rs`](src/session_audio.rs) | The viewer's speakers and microphone during a session. |
+| [`src/host_audio.rs`](src/host_audio.rs) | A Windows host's sound capture and virtual audio cable. |
+| [`src/audio_hub.rs`](src/audio_hub.rs) | The sound the server passes between a host and its viewers. |
+| [`src/audio_device.rs`](src/audio_device.rs) | Audio device streams, converted to and from the session's format. |
 | [`src/helpers.rs`](src/helpers.rs) | Windows helper forms, script resolution, bounded background execution, and reports. |
 | [`src/settings.rs`](src/settings.rs) | Saved connection details and platform-specific password storage. |
 | [`src/desktop_host.rs`](src/desktop_host.rs) | Platform-neutral server host logic: input ownership, Windows and macOS key mapping, capture and pointer geometry, frame hand-off, and cursor compositing. |

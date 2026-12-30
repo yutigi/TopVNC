@@ -26,6 +26,7 @@ pub struct RenderOptions {
     zoom_shortcuts: bool,
     windows_key: bool,
     clipboard: bool,
+    pub audio: ui::AudioView,
     pub ui_scale: f32,
     pub debug: bool,
     pub open: bool,
@@ -53,6 +54,7 @@ impl RenderOptions {
             zoom_shortcuts: config.zoom_shortcuts,
             windows_key: config.windows_key,
             clipboard: config.clipboard,
+            audio: config.audio,
             ui_scale: config.ui_scale,
             debug: config.debug,
             open: false,
@@ -79,6 +81,7 @@ impl RenderOptions {
             zoom_shortcuts: self.zoom_shortcuts,
             windows_key: self.windows_key,
             clipboard: self.clipboard,
+            audio: self.audio,
             ui_scale: self.ui_scale,
             debug: self.debug,
             ..Config::default()
@@ -328,7 +331,13 @@ fn render_loop(
         let apps_area = apps_area.and_then(|area| clip(area, logical));
         let notice = options.windows.notice();
         let notice_area = notice.and_then(|notice| clip(notice.area(logical), logical));
-        let overlay_areas = [notice_area, area, apps_area];
+        // Shown even while the pointer is locked in a game.
+        let badge = options
+            .audio
+            .microphone_live
+            .then(|| ui::microphone_badge(logical))
+            .flatten();
+        let overlay_areas = [notice_area, area, apps_area, badge];
         // The overlay is small; do not upload it on every incoming game frame.
         if redraw {
             let mut canvas = Canvas::new(&mut overlay.pixels, logical.0, logical.1);
@@ -346,6 +355,9 @@ fn render_loop(
                     &options.windows,
                     security,
                 );
+            }
+            if let Some(badge) = badge {
+                ui::draw_microphone_badge(&mut canvas, badge);
             }
             for area in overlay_areas.into_iter().flatten() {
                 overlay

@@ -722,6 +722,22 @@ fn serve_with_backend(
             })
             .map_err(stop_on_error)?;
 
+        // Sound is extra: without it, the desktop is still served.
+        let audio = server.audio();
+        let audio_thread = thread::Builder::new()
+            .name("topvnc-host-audio".into())
+            .spawn_scoped(scope, move || {
+                crate::host_audio::run(&audio, shutdown, &|message| {
+                    report(ServerNotice::Message(message))
+                })
+            })
+            .inspect_err(|error| {
+                report(ServerNotice::Message(format!(
+                    "No sound is offered to viewers: {error}"
+                )))
+            })
+            .ok();
+
         let result = serve_desktop(
             &server,
             follower,
@@ -743,6 +759,11 @@ fn serve_with_backend(
             .join()
             .map_err(|_| "VNC listener thread panicked")?;
         input_thread.join().map_err(|_| "input thread panicked")?;
+        if let Some(audio_thread) = audio_thread {
+            audio_thread
+                .join()
+                .map_err(|_| "host audio thread panicked")?;
+        }
         result
     })
 }

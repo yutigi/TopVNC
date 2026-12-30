@@ -560,6 +560,48 @@ fn input_status_codes_round_trip_and_unknown_codes_mean_rejected() {
     }
 }
 
+fn audio_offer(x: u16, y: u16, width: u16) -> Vec<u8> {
+    let mut stream = vec![0, 0, 0, 1];
+    for value in [x, y, width, 0] {
+        stream.extend_from_slice(&value.to_be_bytes());
+    }
+    stream.extend_from_slice(&protocol::AUDIO_ENCODING.to_be_bytes());
+    stream
+}
+
+#[test]
+fn audio_messages_arrive_whole_and_malformed_ones_are_rejected() {
+    let mut stream = audio_offer(3, 0, 0);
+    let samples = std::array::from_fn(|at| at as i16);
+    let block = AudioEncoder::<2>::default().encode(&samples);
+    sound_message(&block, &mut stream);
+    // An offer from a newer host has bits this viewer does not know.
+    stream.extend_from_slice(&audio_offer(0xfffd, 0, 0));
+    for size in [1, 7, stream.len()] {
+        let (log, _) = replay(stream.chunks(size)).unwrap();
+        assert_eq!(log.len(), 7);
+        assert_eq!(
+            log[1],
+            "AudioOffer(AudioSet { sound: true, microphone: true })"
+        );
+        assert_eq!(log[3], format!("Sound({block:?})"));
+        assert_eq!(
+            log[5],
+            "AudioOffer(AudioSet { sound: true, microphone: false })"
+        );
+    }
+    // Rejected before a body is buffered.
+    for malformed in [
+        audio_offer(1, 1, 0),
+        audio_offer(1, 0, 1),
+        vec![protocol::AUDIO_MESSAGE, 1, 1, 229],
+        vec![protocol::AUDIO_MESSAGE, 1, 255, 255],
+        vec![protocol::AUDIO_MESSAGE, 2, 0, 243],
+    ] {
+        assert!(replay([malformed.as_slice()]).is_err(), "{malformed:?}");
+    }
+}
+
 #[test]
 fn advertised_encodings_match_what_the_reader_accepts() {
     for encoding in [

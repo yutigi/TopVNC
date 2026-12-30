@@ -16,7 +16,9 @@
 //!
 //! Run with `cargo run --release --example latency_bench -- [--size WxH]
 //! [--priority whole|center|mouse|changes] [--seconds N] [--fps N] [--delay-ms N] [--mbps N,N,...]
-//! [--direct] [--ultra] [--mode tight6-push]`.
+//! [--direct] [--ultra] [--mode tight6-push] [--audio]`.
+//! `--audio` also sends synthetic host sound and a microphone, and reports how
+//! much of the sound arrived and its longest gap.
 //! `--direct` bypasses the artificial link. First-region timings end when the
 //! entire 64x64 frame marker is decoded; they exclude upload and display.
 //!
@@ -39,12 +41,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use topvnc::{
-    Encoding, Framebuffer, PerformanceMode, ServerConfig, Session, UpdatePriority, VncServer,
+    AudioEncoder, AudioSet, Encoding, Framebuffer, MICROPHONE_BLOCK_SAMPLES, PerformanceMode,
+    SOUND_BLOCK_SAMPLES, ServerConfig, Session, UpdatePriority, VncServer,
 };
 
 struct Options {
     performance: PerformanceMode,
     direct: bool,
+    audio: bool,
     mode: Option<String>,
     priority: UpdatePriority,
     width: u16,
@@ -67,6 +71,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
     let mut options = Options {
         performance: PerformanceMode::Standard,
         direct: false,
+        audio: false,
         mode: None,
         priority: UpdatePriority::Whole,
         width: 1920,
@@ -86,6 +91,7 @@ fn options() -> Result<Options, Box<dyn Error>> {
         match arg.as_str() {
             "--ultra" => options.performance = PerformanceMode::Ultra,
             "--direct" => options.direct = true,
+            "--audio" => options.audio = true,
             "--mode" => options.mode = Some(value()?),
             "--priority" => {
                 options.priority = match value()?.as_str() {
@@ -360,6 +366,32 @@ struct Outcome {
     kb_per_frame: f64,
 }
 
+/// For `--audio`, on a server that only this process can reach.
+const BENCH_PASSWORD: &str = "bench";
+
+/// Sound blocks received while measuring, and the longest wait for one.
+#[derive(Default)]
+struct SoundArrivals {
+    blocks: usize,
+    last: Option<Instant>,
+    longest_gap: Duration,
+}
+
+/// Call `send` every 10 ms until `stop`.
+fn every_block(stop: &Arc<AtomicBool>, mut send: impl FnMut() + Send + 'static) {
+    let stop = Arc::clone(stop);
+    thread::spawn(move || {
+        let start = Instant::now();
+        let mut sent = 0;
+        while !stop.load(Ordering::Acquire) {
+            send();
+            sent += 1;
+            let next = start + Duration::from_millis(10) * sent;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    });
+}
+
 fn run(
     options: &Options,
     scene: &Arc<Scene>,
@@ -374,6 +406,8 @@ fn run(
         ServerConfig {
             priority: options.priority,
             performance: options.performance,
+            // Sound is offered only to viewers that log in.
+            password: options.audio.then(|| BENCH_PASSWORD.into()),
             allow_insecure: true,
             ..ServerConfig::default()
         },
@@ -418,7 +452,7 @@ fn run(
 
     let mut session =
         Session::connect_with_encoding(&link.to_string(), true, mode.encoding, || {
-            unreachable!("the benchmark server uses no authentication")
+            Ok(BENCH_PASSWORD.into())
         })?;
     session.set_continuous_updates(mode.requests == Requests::Push);
     let writer = session.writer();
@@ -442,6 +476,39 @@ fn run(
         )
     };
     let mut bytes_at_warmup = None;
+    let sound = Arc::new(Mutex::new(SoundArrivals::default()));
+    if options.audio {
+        let on = AudioSet {
+            sound: true,
+            microphone: true,
+        };
+        let arrivals = Arc::clone(&sound);
+        writer.on_sound(move |_| {
+            let now = Instant::now();
+            if now < warmup || now >= end {
+                return;
+            }
+            let mut arrivals = arrivals.lock().unwrap();
+            arrivals.blocks += 1;
+            if let Some(last) = arrivals.last.replace(now) {
+                arrivals.longest_gap = arrivals.longest_gap.max(now - last);
+            }
+        })?;
+        let host = server.audio();
+        host.set_offer(on);
+        let mut at = 0i16;
+        every_block(&stop, move || {
+            at = at.wrapping_add(1);
+            host.send_sound(&[at; SOUND_BLOCK_SAMPLES]);
+            host.mix_microphones(&mut [0; MICROPHONE_BLOCK_SAMPLES]);
+        });
+        let (writer, mut encoder) = (writer.clone(), AudioEncoder::<1>::default());
+        every_block(&stop, move || {
+            // Does nothing until the offer arrives.
+            let _ = writer.select_audio(on);
+            let _ = writer.send_microphone(&encoder.encode(&[1_000; MICROPHONE_BLOCK_SAMPLES]));
+        });
+    }
     writer.request_update(false, width, height)?;
     while Instant::now() < end {
         let apply = |x, y, w, h, bytes: &[u8]| {
@@ -494,6 +561,14 @@ fn run(
     producer.join().unwrap();
     let _ = writer.shutdown();
     server.stop();
+    if options.audio {
+        let sound = sound.lock().unwrap();
+        println!(
+            "sound: {:.1}% of blocks arrived, longest gap {:.0} ms",
+            sound.blocks as f64 / options.seconds,
+            sound.longest_gap.as_secs_f64() * 1e3
+        );
+    }
 
     if latencies.is_empty() || first_regions.is_empty() {
         return Err("no measured frames or complete frame markers arrived".into());

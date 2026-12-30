@@ -3,6 +3,7 @@
 //! `--windows` opens the APPS tab with cards, `--list` as a list,
 //! `--served` with one of its windows shown, `--hover` with the pointer over
 //! a window, and `--buttons` draws the on-screen buttons of the closed panel.
+//! `--audio` turns the microphone on, and with `--buttons` shows its badge.
 //! `--size=WIDTHxHEIGHT` lays the APPS tab out for a viewer of that size
 //! instead of 1280x720.
 #[allow(dead_code)]
@@ -164,13 +165,28 @@ fn main() -> io::Result<()> {
         let panel = windows.panel();
         (2 * panel.x + panel.w, 2 * panel.y + panel.h + 2)
     } else {
-        (280, 60)
+        if has("--audio") {
+            (640, 240)
+        } else {
+            (280, 60)
+        }
     };
     let mut pixels = vec![ui::BG; width * height];
     ui::overlay(
         &mut ui::Canvas::new(&mut pixels, width, height),
         &ui::Config {
             debug: has("--debug"),
+            audio: ui::AudioView {
+                offer: topvnc::AudioSet {
+                    sound: available,
+                    microphone: available,
+                },
+                on: topvnc::AudioSet {
+                    sound: available,
+                    microphone: has("--audio"),
+                },
+                microphone_live: has("--audio"),
+            },
             ..ui::Config::default()
         },
         open,
@@ -182,6 +198,12 @@ fn main() -> io::Result<()> {
         &windows,
         &ui::ViewerSecurity::PublicRoots,
     );
+    if has("--audio") {
+        let mut canvas = ui::Canvas::new(&mut pixels, width, height);
+        if let Some(badge) = ui::microphone_badge((width, height)).filter(|_| !open) {
+            ui::draw_microphone_badge(&mut canvas, badge);
+        }
+    }
     let mut output = io::BufWriter::new(io::stdout().lock());
     write!(output, "P6\n{width} {height}\n255\n")?;
     for pixel in pixels {
